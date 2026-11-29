@@ -1,0 +1,6 @@
+{
+  "name": "Калькулум",
+  "description": "Среда финансово-экономического моделирования (Параметры, CAPEX, OPEX, CashFlow) с детерминированным расчетным ядром и LLM-агентами.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

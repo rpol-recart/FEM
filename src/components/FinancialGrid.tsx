@@ -1,0 +1,1392 @@
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Check,
+  X,
+  Plus,
+  Search,
+  FunctionSquare,
+  AlertTriangle,
+} from 'lucide-react';
+import {
+  AuditFinding,
+  CellOrigin,
+  ComputedModelResult,
+  FinancialProject,
+  PERIODS,
+  ProposedChange,
+  SelectedCellInfo,
+  SourceReference,
+} from '../types/model';
+import { formatNumberRu } from '../engine/calcEngine';
+import { extractFormulaIdentifiers, formulaToReadableChips } from '../engine/safeFormula';
+import { NavSectionKey } from './LeftNavigation';
+
+interface FinancialGridProps {
+  project: FinancialProject;
+  previewProject: FinancialProject;
+  computed: ComputedModelResult;
+  previewComputed: ComputedModelResult;
+  activeSection: NavSectionKey;
+  selectedCell: SelectedCellInfo | null;
+  onSelectCell: (info: SelectedCellInfo) => void;
+  onOpenSourceRef: (ref: SourceReference) => void;
+  onUpdateParameter: (paramId: string, newVal: number | number[]) => void;
+  onUpdateCapexCell: (capexId: string, qIdx: number, newVal: number) => void;
+  onUpdateOpexFormula: (opexId: string, newFormula: string) => void;
+  onApproveAiOrigin: (section: 'parameters' | 'capex' | 'opex', id: string) => void;
+  onAddManualCapex: (name: string) => void;
+  onAddManualOpex: (name: string, formula: string) => void;
+  pendingChanges: ProposedChange[];
+  onAcceptDiff: (diffId: string) => void;
+  onRejectDiff: (diffId: string) => void;
+  onAcceptAllDiffs: () => void;
+  onRejectAllDiffs: () => void;
+  auditFindings: AuditFinding[];
+  activeScenarioId: string;
+}
+
+interface EditingCellState {
+  section: 'parameters' | 'capex';
+  rowId: string;
+  qIdx: number | null;
+  draft: string;
+}
+
+export const FinancialGrid: React.FC<FinancialGridProps> = ({
+  project,
+  previewProject,
+  computed,
+  previewComputed,
+  activeSection,
+  selectedCell,
+  onSelectCell,
+  onOpenSourceRef,
+  onUpdateParameter,
+  onUpdateCapexCell,
+  onUpdateOpexFormula,
+  onApproveAiOrigin,
+  onAddManualCapex,
+  onAddManualOpex,
+  pendingChanges,
+  onAcceptDiff,
+  onRejectDiff,
+  onAcceptAllDiffs,
+  onRejectAllDiffs,
+  auditFindings,
+  activeScenarioId,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [editing, setEditing] = useState<EditingCellState | null>(null);
+  const [editingFormula, setEditingFormula] = useState<string | null>(null);
+  const [addingKind, setAddingKind] = useState<'capex' | 'opex' | null>(null);
+  const [newRowName, setNewRowName] = useState('');
+  const [newRowFormula, setNewRowFormula] = useState('revenue * 0.02 * inflationFactor');
+  const [selectedValues, setSelectedValues] = useState<number[]>([]);
+  const editInputRef = useRef<HTMLInputElement>(null);
+
+  const activePending = useMemo(
+    () => pendingChanges.filter((c) => c.status === 'pending'),
+    [pendingChanges]
+  );
+  const hasDiff = activePending.length > 0;
+  const isBaseScenario =
+    (project.scenarios.find((s) => s.id === activeScenarioId)?.isBase ?? true) === true;
+
+  useEffect(() => {
+    if (editing && editInputRef.current) {
+      editInputRef.current.focus();
+      editInputRef.current.select();
+    }
+  }, [editing]);
+
+  // Map param ID -> Russian Name for readable formula chips
+  const paramNamesMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    previewProject.parameters.forEach((p) => {
+      m[p.id] = p.name;
+    });
+    return m;
+  }, [previewProject.parameters]);
+
+  // Map row ID -> highest audit finding severity
+  const auditByRow = useMemo(() => {
+    const map: Record<string, AuditFinding> = {};
+    for (const f of auditFindings) {
+      if (!f.targetId) continue;
+      const existing = map[f.targetId];
+      if (!existing || (f.severity === 'error' && existing.severity !== 'error')) {
+        map[f.targetId] = f;
+      }
+    }
+    return map;
+  }, [auditFindings]);
+
+  // Helper to locate a pending diff targeting a specific row
+  const findRowDiff = (
+    section: 'parameters' | 'capex' | 'opex',
+    rowId: string
+  ): ProposedChange | undefined => {
+    return activePending.find((d) => {
+      if (d.targetId === rowId) return true;
+      if (section === 'capex' && d.type === 'add_capex' && d.newCapexItem?.id === rowId)
+        return true;
+      if (section === 'opex' && d.type === 'add_opex' && d.newOpexItem?.id === rowId)
+        return true;
+      if (
+        section === 'capex' &&
+        (d.type === 'shift_capex_quarters' || d.type === 'scale_capex_percent') &&
+        (!d.targetId || d.targetId === rowId)
+      ) {
+        return true;
+      }
+      if (section === 'parameters' && rowId === 'ramp_up' && d.type === 'shift_capex_quarters') {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const toggleGroup = (key: string) => {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const getCellTextColor = (origin: CellOrigin, val: number) => {
+    if (val < -0.005) return 'text-red-700';
+    if (origin === 'input') return 'text-blue-700';
+    if (origin === 'link') return 'text-emerald-700';
+    if (origin === 'ai_proposed') return 'text-violet-800';
+    return 'text-slate-900';
+  };
+
+  const matchesSearch = (text: string) => {
+    if (!searchQuery.trim()) return true;
+    return text.toLowerCase().includes(searchQuery.trim().toLowerCase());
+  };
+
+  const startEdit = (
+    section: 'parameters' | 'capex',
+    rowId: string,
+    qIdx: number | null,
+    currentVal: number
+  ) => {
+    if (!isBaseScenario) return;
+    setEditing({
+      section,
+      rowId,
+      qIdx,
+      draft: String(Math.round(currentVal * 100) / 100),
+    });
+  };
+
+  const commitEdit = () => {
+    if (!editing) return;
+    const parsed = parseFloat(editing.draft.replace(',', '.').replace(/\s+/g, ''));
+    if (Number.isFinite(parsed)) {
+      if (editing.section === 'parameters') {
+        const param = project.parameters.find((p) => p.id === editing.rowId);
+        if (param) {
+          if (Array.isArray(param.value) && editing.qIdx !== null) {
+            const nextArr = [...param.value];
+            nextArr[editing.qIdx] = parsed;
+            onUpdateParameter(param.id, nextArr);
+          } else {
+            onUpdateParameter(param.id, parsed);
+          }
+        }
+      } else if (editing.section === 'capex' && editing.qIdx !== null) {
+        onUpdateCapexCell(editing.rowId, editing.qIdx, Math.max(0, parsed));
+      }
+    }
+    setEditing(null);
+  };
+
+  const handleSelectWithMulti = (info: SelectedCellInfo, e: React.MouseEvent) => {
+    onSelectCell(info);
+    setEditingFormula(null);
+    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+      setSelectedValues((prev) => [...prev, info.value]);
+    } else {
+      setSelectedValues([info.value]);
+    }
+  };
+
+  const handleCopyKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && selectedCell && !editing) {
+      navigator.clipboard?.writeText(String(Math.round(selectedCell.value * 100) / 100));
+    }
+  };
+
+  const showParams = activeSection === 'all' || activeSection === 'parameters';
+  const showCapex = activeSection === 'all' || activeSection === 'capex';
+  const showOpex = activeSection === 'all' || activeSection === 'opex';
+  const showCashflow = activeSection === 'all' || activeSection === 'cashflow';
+
+  // Display project is previewProject when diffs exist, else project
+  const displayProject = hasDiff ? previewProject : project;
+  const displayComputed = hasDiff ? previewComputed : computed;
+
+  // CashFlow structured rows
+  const cashflowRows: Array<{
+    id: string;
+    name: string;
+    values: number[];
+    oldValues: number[];
+    origin: CellOrigin;
+    formula: string;
+    isBold?: boolean;
+    isPercent?: boolean;
+    isTotalLast?: boolean;
+    bgClass?: string;
+    upstreamIds?: string[];
+  }> = [
+    {
+      id: 'cf_volume',
+      name: 'Объем производства (тыс. ед.)',
+      values: displayComputed.volume,
+      oldValues: computed.volume,
+      origin: 'link',
+      formula: 'lines_count * capacity_per_line * (ramp_up / 100)',
+      upstreamIds: ['lines_count', 'capacity_per_line', 'ramp_up'],
+    },
+    {
+      id: 'cf_revenue',
+      name: 'Выручка (без НДС)',
+      values: displayComputed.revenueExclVat,
+      oldValues: computed.revenueExclVat,
+      origin: 'link',
+      formula: 'volume * unit_price / 1000 * inflationFactor',
+      isBold: true,
+      upstreamIds: ['unit_price', 'ramp_up', 'inflation_rate'],
+    },
+    {
+      id: 'cf_opex',
+      name: 'Операционные расходы (OPEX без НДС)',
+      values: displayComputed.opexTotalExclVat.map((v) => -v),
+      oldValues: computed.opexTotalExclVat.map((v) => -v),
+      origin: 'link',
+      formula: '-SUM(OPEX)',
+      upstreamIds: displayProject.opex.map((o) => o.id),
+    },
+    {
+      id: 'cf_ebitda',
+      name: 'EBITDA',
+      values: displayComputed.ebitda,
+      oldValues: computed.ebitda,
+      origin: 'formula',
+      formula: 'revenue - OPEX',
+      isBold: true,
+      bgClass: 'bg-slate-50/80',
+      upstreamIds: ['cf_revenue', 'cf_opex'],
+    },
+    {
+      id: 'cf_ebitda_margin',
+      name: 'Рентабельность EBITDA (%)',
+      values: displayComputed.ebitdaMargin,
+      oldValues: computed.ebitdaMargin,
+      origin: 'formula',
+      formula: 'EBITDA / revenue * 100',
+      isPercent: true,
+    },
+    {
+      id: 'cf_depr',
+      name: 'Амортизация основных средств',
+      values: displayComputed.depreciation.map((v) => -v),
+      oldValues: computed.depreciation.map((v) => -v),
+      origin: 'link',
+      formula: '-CAPEX_Depreciation',
+      upstreamIds: displayProject.capex.map((c) => c.id),
+    },
+    {
+      id: 'cf_tax',
+      name: 'Налог на прибыль',
+      values: displayComputed.profitTax.map((v) => -v),
+      oldValues: computed.profitTax.map((v) => -v),
+      origin: 'formula',
+      formula: '-max(0, EBIT_after_loss_offset) * profit_tax_rate / 100',
+      upstreamIds: ['profit_tax_rate'],
+    },
+    {
+      id: 'cf_vat',
+      name: 'Сальдо НДС (возмещение / уплата)',
+      values: displayComputed.vatBalance,
+      oldValues: computed.vatBalance,
+      origin: 'formula',
+      formula: 'Input_VAT(CAPEX + OPEX) - Output_VAT(revenue)',
+      upstreamIds: ['vat_rate'],
+    },
+    {
+      id: 'cf_ocf',
+      name: 'Операционный денежный поток (OCF)',
+      values: displayComputed.operatingCashFlow,
+      oldValues: computed.operatingCashFlow,
+      origin: 'formula',
+      formula: 'revenue_incl_VAT - OPEX_incl_VAT - profitTax + vatBalance',
+      isBold: true,
+      bgClass: 'bg-slate-50/80',
+    },
+    {
+      id: 'cf_icf',
+      name: 'Инвестиционный поток (CAPEX с НДС)',
+      values: displayComputed.investingCashFlow,
+      oldValues: computed.investingCashFlow,
+      origin: 'link',
+      formula: '-CAPEX_CashOut_incl_VAT',
+      upstreamIds: displayProject.capex.map((c) => c.id),
+    },
+    {
+      id: 'cf_fcf',
+      name: 'Свободный денежный поток (FCF)',
+      values: displayComputed.freeCashFlow,
+      oldValues: computed.freeCashFlow,
+      origin: 'formula',
+      formula: 'OCF + ICF',
+      isBold: true,
+      bgClass: 'bg-blue-50/50',
+    },
+    {
+      id: 'cf_cumulative',
+      name: 'Накопленный денежный поток (Cumulative CF)',
+      values: displayComputed.cumulativeCashFlow,
+      oldValues: computed.cumulativeCashFlow,
+      origin: 'formula',
+      formula: 'Cumulative(FCF)',
+      isBold: true,
+      isTotalLast: true,
+      bgClass: 'bg-slate-100/70',
+    },
+  ];
+
+  // Render human-readable formula chips in Formula Bar
+  const activeFormulaChips = useMemo(() => {
+    if (!selectedCell?.formula) return [];
+    return formulaToReadableChips(selectedCell.formula, paramNamesMap);
+  }, [selectedCell?.formula, paramNamesMap]);
+
+  const multiSum = selectedValues.reduce((a, b) => a + b, 0);
+  const multiAvg = selectedValues.length > 0 ? multiSum / selectedValues.length : 0;
+
+  return (
+    <div
+      className="flex-1 flex flex-col min-h-0 bg-white outline-none"
+      tabIndex={0}
+      onKeyDown={handleCopyKeyDown}
+    >
+      {/* Inline Pending AI Diff Action Banner */}
+      {hasDiff && (
+        <div className="px-4 py-2 bg-violet-50 border-b border-violet-200 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2 text-xs text-violet-900 min-w-0">
+            <span className="font-semibold whitespace-nowrap">
+              Режим проверки правок ИИ ({activePending.length})
+            </span>
+            <span className="text-violet-400" aria-hidden="true">
+              ·
+            </span>
+            <span className="truncate text-violet-800">
+              {activePending.map((d) => d.title).join('; ')}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onAcceptAllDiffs}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Принять всё</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRejectAllDiffs}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Отклонить</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Excel-Style Formula Bar + Search + Multi-Select Readout */}
+      <div className="px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
+        {/* Left: Formula Bar with Human-Readable Chips */}
+        <div className="flex items-center gap-2.5 flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 shrink-0">
+            <FunctionSquare className="w-3.5 h-3.5 text-slate-400" />
+            <span className="max-w-[160px] truncate text-slate-700 font-semibold">
+              {selectedCell ? selectedCell.rowName : 'Выберите ячейку'}
+            </span>
+          </div>
+
+          <div className="h-4 w-px bg-slate-200 shrink-0" />
+
+          {selectedCell?.section === 'opex' && editingFormula !== null ? (
+            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+              <input
+                type="text"
+                value={editingFormula}
+                onChange={(e) => setEditingFormula(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    onUpdateOpexFormula(selectedCell.rowId, editingFormula);
+                    setEditingFormula(null);
+                  } else if (e.key === 'Escape') {
+                    setEditingFormula(null);
+                  }
+                }}
+                className="flex-1 px-2 py-1 text-xs font-mono text-slate-900 bg-blue-50/40 border border-blue-400 rounded-md focus:outline-none"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateOpexFormula(selectedCell.rowId, editingFormula);
+                  setEditingFormula(null);
+                }}
+                className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                title="Сохранить формулу"
+              >
+                <Check className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingFormula(null)}
+                className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
+                title="Отмена"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : selectedCell?.formula ? (
+            <div
+              onClick={() => {
+                if (selectedCell.section === 'opex' && isBaseScenario) {
+                  setEditingFormula(selectedCell.formula ?? '');
+                }
+              }}
+              title={
+                selectedCell.section === 'opex'
+                  ? 'Нажмите, чтобы редактировать формулу драйвера'
+                  : selectedCell.formula
+              }
+              className={`flex items-center gap-1 overflow-x-auto py-0.5 flex-1 min-w-0 ${
+                selectedCell.section === 'opex' && isBaseScenario
+                  ? 'cursor-text hover:bg-slate-50 px-1.5 rounded'
+                  : ''
+              }`}
+            >
+              <span className="text-xs font-mono text-slate-400 mr-0.5">=</span>
+              {activeFormulaChips.map((chip, idx) =>
+                chip.kind === 'var' ? (
+                  <span
+                    key={idx}
+                    className="px-1.5 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200/80 rounded-xs whitespace-nowrap"
+                  >
+                    {chip.label}
+                  </span>
+                ) : chip.kind === 'fn' ? (
+                  <span
+                    key={idx}
+                    className="text-[11px] font-mono font-semibold text-blue-700 whitespace-nowrap"
+                  >
+                    {chip.label}
+                  </span>
+                ) : (
+                  <span
+                    key={idx}
+                    className="text-xs font-mono text-slate-600 whitespace-nowrap"
+                  >
+                    {chip.label}
+                  </span>
+                )
+              )}
+            </div>
+          ) : (
+            <span className="text-xs text-slate-400 truncate">
+              {selectedCell
+                ? `${formatNumberRu(selectedCell.value, 2)} ${selectedCell.unit ?? ''} · Двойной клик по синей ячейке для редактирования`
+                : 'Кликните по любой ячейке для просмотра формулы и первоисточника'}
+            </span>
+          )}
+        </div>
+
+        {/* Right: Multi-select Sum/Avg + Search */}
+        <div className="flex items-center gap-3 shrink-0">
+          {selectedValues.length > 1 && (
+            <div className="text-xs font-mono tabular-nums text-slate-500 hidden xl:flex items-center gap-2">
+              <span>Выбрано: {selectedValues.length}</span>
+              <span aria-hidden="true">·</span>
+              <span>Сумма: {formatNumberRu(multiSum, 1)}</span>
+              <span aria-hidden="true">·</span>
+              <span>Среднее: {formatNumberRu(multiAvg, 1)}</span>
+            </div>
+          )}
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Поиск статьи..."
+              className="w-44 pl-8 pr-2.5 py-1 text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Main Dense Spreadsheet Grid */}
+      <div className="flex-1 overflow-auto">
+        <table className="w-full border-collapse text-xs">
+          <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
+            <tr className="h-9">
+              <th className="sticky left-0 z-20 bg-slate-50 text-left font-semibold text-slate-600 px-3 border-r border-slate-200 min-w-[270px] max-w-[320px]">
+                Статья / Показатель
+              </th>
+              <th className="text-left font-medium text-slate-500 px-2 border-r border-slate-200 w-[76px] whitespace-nowrap">
+                Ед.
+              </th>
+              {PERIODS.map((p) => (
+                <th
+                  key={p}
+                  className="text-right font-semibold text-slate-600 px-2.5 border-r border-slate-200/80 min-w-[82px] whitespace-nowrap font-mono tabular-nums"
+                >
+                  {p}
+                </th>
+              ))}
+              <th className="text-right font-semibold text-slate-800 px-3 min-w-[92px] whitespace-nowrap bg-slate-100/70">
+                Итого / Ср.
+              </th>
+            </tr>
+          </thead>
+
+          <tbody className="divide-y divide-slate-200/70">
+            {/* ==================== LAYER 1: PARAMETERS ==================== */}
+            {showParams && (
+              <>
+                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                  <td
+                    colSpan={PERIODS.length + 3}
+                    className="px-3 py-1.5 font-semibold text-slate-800"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup('parameters')}
+                      className="flex items-center gap-1.5 w-full text-left cursor-pointer"
+                    >
+                      {collapsed['parameters'] ? (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>Слой 1 · Параметры и драйверы проекта</span>
+                      <span className="text-[11px] font-normal text-slate-500 ml-1">
+                        {isBaseScenario ? 'двойной клик для ввода' : 'активен сценарий'}
+                      </span>
+                    </button>
+                  </td>
+                </tr>
+
+                {!collapsed['parameters'] &&
+                  displayProject.parameters
+                    .filter((p) => matchesSearch(p.name))
+                    .map((param) => {
+                      const origParam = project.parameters.find((x) => x.id === param.id);
+                      const rowDiff = findRowDiff('parameters', param.id);
+                      const audit = auditByRow[param.id];
+
+                      const getVals = (pObj: typeof param | undefined): number[] => {
+                        if (!pObj) return Array(PERIODS.length).fill(0);
+                        if (Array.isArray(pObj.value)) return pObj.value;
+                        return Array(PERIODS.length).fill(pObj.value);
+                      };
+
+                      const vals = getVals(param);
+                      const oldVals = getVals(origParam);
+                      const avgVal = vals.reduce((a, b) => a + b, 0) / vals.length;
+
+                      return (
+                        <tr
+                          key={param.id}
+                          className={`h-9 hover:bg-slate-50/90 transition-colors ${
+                            param.origin === 'ai_proposed' ? 'bg-violet-50/40' : ''
+                          }`}
+                        >
+                          <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`truncate text-slate-800 ${
+                                  audit
+                                    ? audit.severity === 'error'
+                                      ? 'audit-underline-error'
+                                      : 'audit-underline'
+                                    : ''
+                                }`}
+                              >
+                                {param.name}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {param.sourceRef && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenSourceRef(param.sourceRef!)}
+                                    title={`Источник: ${param.sourceRef.docName}, стр. ${param.sourceRef.page}`}
+                                    className="p-0.5 text-slate-400 hover:text-blue-700 transition-colors cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {rowDiff && (
+                                  <div className="flex items-center gap-0.5 ml-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => onAcceptDiff(rowDiff.id)}
+                                      title="Принять правку ИИ"
+                                      className="p-0.5 text-emerald-700 hover:bg-emerald-100 rounded cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onRejectDiff(rowDiff.id)}
+                                      title="Отклонить правку ИИ"
+                                      className="p-0.5 text-red-700 hover:bg-red-100 rounded cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-2 text-slate-500 border-r border-slate-200 whitespace-nowrap">
+                            {param.unit}
+                          </td>
+                          {vals.map((val, qIdx) => {
+                            const oldVal = oldVals[qIdx];
+                            const changed = hasDiff && Math.abs(val - oldVal) > 0.005;
+                            const isSelected =
+                              selectedCell?.rowId === param.id &&
+                              selectedCell?.quarterIndex === qIdx;
+                            const isEditing =
+                              editing?.section === 'parameters' &&
+                              editing?.rowId === param.id &&
+                              (param.isQuarterly ? editing?.qIdx === qIdx : editing?.qIdx === qIdx);
+
+                            return (
+                              <td
+                                key={qIdx}
+                                onClick={(e) =>
+                                  handleSelectWithMulti(
+                                    {
+                                      section: 'parameters',
+                                      rowId: param.id,
+                                      rowName: param.name,
+                                      quarterIndex: qIdx,
+                                      value: val,
+                                      origin: param.origin,
+                                      unit: param.unit,
+                                      sourceRef: param.sourceRef,
+                                    },
+                                    e
+                                  )
+                                }
+                                onDoubleClick={() =>
+                                  startEdit('parameters', param.id, qIdx, val)
+                                }
+                                className={`px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 cursor-cell select-none ${
+                                  isSelected ? 'ring-2 ring-inset ring-blue-600 bg-blue-50/40' : ''
+                                } ${changed ? 'bg-emerald-50/70' : ''}`}
+                              >
+                                {isEditing ? (
+                                  <input
+                                    ref={editInputRef}
+                                    type="text"
+                                    value={editing.draft}
+                                    onChange={(e) =>
+                                      setEditing({ ...editing, draft: e.target.value })
+                                    }
+                                    onBlur={commitEdit}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') commitEdit();
+                                      if (e.key === 'Escape') setEditing(null);
+                                    }}
+                                    className="w-full text-right bg-white px-1 py-0.5 border border-blue-500 rounded-xs focus:outline-none text-blue-800"
+                                  />
+                                ) : changed ? (
+                                  <div className="flex flex-col items-end leading-tight py-0.5">
+                                    <span className="text-[10px] line-through text-red-600/80">
+                                      {formatNumberRu(oldVal, param.unit === '%' ? 0 : 1)}
+                                    </span>
+                                    <span className="text-emerald-800 font-semibold">
+                                      {formatNumberRu(val, param.unit === '%' ? 0 : 1)}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className={getCellTextColor(param.origin, val)}>
+                                    {formatNumberRu(
+                                      val,
+                                      param.unit === '₽/м²' || param.unit === 'шт.' || param.unit === 'чел.' || param.unit === '%'
+                                        ? 0
+                                        : 1
+                                    )}
+                                  </span>
+                                )}
+                              </td>
+                            );
+                          })}
+                          <td className="px-3 text-right font-mono tabular-nums font-medium text-slate-600 bg-slate-50/60">
+                            {formatNumberRu(
+                              avgVal,
+                              param.unit === '₽/м²' || param.unit === 'шт.' || param.unit === 'чел.'
+                                ? 0
+                                : 1
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+              </>
+            )}
+
+            {/* ==================== LAYER 2A: CAPEX ==================== */}
+            {showCapex && (
+              <>
+                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                  <td
+                    colSpan={PERIODS.length + 3}
+                    className="px-3 py-1.5 font-semibold text-slate-800"
+                  >
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup('capex')}
+                        className="flex items-center gap-1.5 text-left cursor-pointer"
+                      >
+                        {collapsed['capex'] ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                        )}
+                        <span>Слой 2 · Реестр CAPEX (без НДС, млн ₽)</span>
+                      </button>
+                      {isBaseScenario && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingKind('capex');
+                            setNewRowName('');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Статья CAPEX</span>
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+
+                {addingKind === 'capex' && (
+                  <tr className="bg-blue-50/50 h-10">
+                    <td colSpan={PERIODS.length + 3} className="px-3 py-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={newRowName}
+                          onChange={(e) => setNewRowName(e.target.value)}
+                          placeholder="Название новой статьи CAPEX (например, Складской кран-балка)"
+                          className="flex-1 max-w-md px-2.5 py-1 text-xs bg-white border border-blue-300 rounded-md focus:outline-none"
+                          autoFocus
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && newRowName.trim()) {
+                              onAddManualCapex(newRowName.trim());
+                              setAddingKind(null);
+                            }
+                            if (e.key === 'Escape') setAddingKind(null);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (newRowName.trim()) {
+                              onAddManualCapex(newRowName.trim());
+                              setAddingKind(null);
+                            }
+                          }}
+                          className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 rounded-md cursor-pointer"
+                        >
+                          Добавить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddingKind(null)}
+                          className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+
+                {!collapsed['capex'] &&
+                  displayProject.capex
+                    .filter((c) => matchesSearch(c.name) || matchesSearch(c.category))
+                    .map((item) => {
+                      const vals = displayComputed.capexByItem[item.id] ?? item.schedule;
+                      const oldVals = computed.capexByItem[item.id] ?? Array(PERIODS.length).fill(0);
+                      const isNewlyAdded =
+                        hasDiff && !project.capex.some((orig) => orig.id === item.id);
+                      const rowDiff = findRowDiff('capex', item.id);
+                      const total = vals.reduce((a, b) => a + b, 0);
+                      const oldTotal = oldVals.reduce((a, b) => a + b, 0);
+                      const audit = auditByRow[item.id];
+
+                      return (
+                        <tr
+                          key={item.id}
+                          className={`h-9 hover:bg-slate-50/90 transition-colors ${
+                            isNewlyAdded
+                              ? 'bg-emerald-50/60'
+                              : item.origin === 'ai_proposed'
+                                ? 'bg-violet-50/50'
+                                : ''
+                          }`}
+                        >
+                          <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`truncate text-slate-800 ${
+                                    audit ? 'audit-underline' : ''
+                                  }`}
+                                >
+                                  {item.name}
+                                </span>
+                                {item.origin === 'ai_proposed' && !rowDiff && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onApproveAiOrigin('capex', item.id)}
+                                    title="Подтвердить извлеченные ИИ данные"
+                                    className="text-[10px] font-semibold text-violet-700 hover:text-emerald-700 whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    ИИ · подтвердить
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {item.sourceRef && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenSourceRef(item.sourceRef!)}
+                                    title={`Источник: ${item.sourceRef.docName}, стр. ${item.sourceRef.page}`}
+                                    className="p-0.5 text-slate-400 hover:text-blue-700 cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {rowDiff && (
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => onAcceptDiff(rowDiff.id)}
+                                      title="Принять правку"
+                                      className="p-0.5 text-emerald-700 hover:bg-emerald-100 rounded cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onRejectDiff(rowDiff.id)}
+                                      title="Отклонить правку"
+                                      className="p-0.5 text-red-700 hover:bg-red-100 rounded cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-2 text-slate-500 border-r border-slate-200 whitespace-nowrap">
+                            НДС {item.vatRate}%
+                          </td>
+                          {vals.map((val, qIdx) => {
+                            const oldVal = oldVals[qIdx] ?? 0;
+                            const changed =
+                              hasDiff && (isNewlyAdded || Math.abs(val - oldVal) > 0.005);
+                            const isSelected =
+                              selectedCell?.rowId === item.id &&
+                              selectedCell?.quarterIndex === qIdx;
+                            const isEditing =
+                              editing?.section === 'capex' &&
+                              editing?.rowId === item.id &&
+                              editing?.qIdx === qIdx;
+
+                            return (
+                              <td
+                                key={qIdx}
+                                onClick={(e) =>
+                                  handleSelectWithMulti(
+                                    {
+                                      section: 'capex',
+                                      rowId: item.id,
+                                      rowName: item.name,
+                                      quarterIndex: qIdx,
+                                      value: val,
+                                      origin: item.origin,
+                                      unit: 'млн ₽',
+                                      sourceRef: item.sourceRef,
+                                    },
+                                    e
+                                  )
+                                }
+                                onDoubleClick={() => startEdit('capex', item.id, qIdx, val)}
+                                className={`px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 cursor-cell select-none ${
+                                  isSelected ? 'ring-2 ring-inset ring-blue-600 bg-blue-50/40' : ''
+                                } ${changed ? 'bg-emerald-50/70' : ''}`}
+                              >
+                                {isEditing ? (
+                                  <input
+                                    ref={editInputRef}
+                                    type="text"
+                                    value={editing.draft}
+                                    onChange={(e) =>
+                                      setEditing({ ...editing, draft: e.target.value })
+                                    }
+                                    onBlur={commitEdit}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') commitEdit();
+                                      if (e.key === 'Escape') setEditing(null);
+                                    }}
+                                    className="w-full text-right bg-white px-1 py-0.5 border border-blue-500 rounded-xs focus:outline-none text-blue-800"
+                                  />
+                                ) : changed ? (
+                                  <div className="flex flex-col items-end leading-tight py-0.5">
+                                    {!isNewlyAdded && (
+                                      <span className="text-[10px] line-through text-red-600/80">
+                                        {oldVal === 0 ? '—' : formatNumberRu(oldVal, 1)}
+                                      </span>
+                                    )}
+                                    <span className="text-emerald-800 font-semibold">
+                                      {val === 0 ? '—' : formatNumberRu(val, 1)}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span
+                                    className={
+                                      val === 0
+                                        ? 'text-slate-300'
+                                        : getCellTextColor(item.origin, val)
+                                    }
+                                  >
+                                    {val === 0 ? '—' : formatNumberRu(val, 1)}
+                                  </span>
+                                )}
+                              </td>
+                            );
+                          })}
+                          <td className="px-3 text-right font-mono tabular-nums font-semibold text-slate-900 bg-slate-50/60">
+                            {hasDiff && Math.abs(total - oldTotal) > 0.05 ? (
+                              <span className="text-emerald-800">{formatNumberRu(total, 1)}</span>
+                            ) : (
+                              formatNumberRu(total, 1)
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+
+                {/* CAPEX Total Row */}
+                {!collapsed['capex'] && (
+                  <tr className="h-9 bg-slate-50 font-semibold border-t border-slate-300/80">
+                    <td className="sticky left-0 bg-slate-50 px-3 border-r border-slate-200 text-slate-900">
+                      Итого CAPEX (без НДС)
+                    </td>
+                    <td className="px-2 text-slate-500 font-normal border-r border-slate-200">
+                      млн ₽
+                    </td>
+                    {displayComputed.capexTotalExclVat.map((val, qIdx) => (
+                      <td
+                        key={qIdx}
+                        className="px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 text-slate-900"
+                      >
+                        {val === 0 ? '—' : formatNumberRu(val, 1)}
+                      </td>
+                    ))}
+                    <td className="px-3 text-right font-mono tabular-nums text-slate-900 bg-slate-100/80">
+                      {formatNumberRu(displayComputed.kpis.totalCapex, 1)}
+                    </td>
+                  </tr>
+                )}
+              </>
+            )}
+
+            {/* ==================== LAYER 2B: OPEX ==================== */}
+            {showOpex && (
+              <>
+                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                  <td
+                    colSpan={PERIODS.length + 3}
+                    className="px-3 py-1.5 font-semibold text-slate-800"
+                  >
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup('opex')}
+                        className="flex items-center gap-1.5 text-left cursor-pointer"
+                      >
+                        {collapsed['opex'] ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                        )}
+                        <span>Слой 2 · Реестр OPEX (формульные драйверы, млн ₽)</span>
+                      </button>
+                      {isBaseScenario && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingKind('opex');
+                            setNewRowName('');
+                            setNewRowFormula('max(revenue * 0.03, 1.0) * inflationFactor');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Статья OPEX</span>
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+
+                {addingKind === 'opex' && (
+                  <tr className="bg-blue-50/50 h-11">
+                    <td colSpan={PERIODS.length + 3} className="px-3 py-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={newRowName}
+                          onChange={(e) => setNewRowName(e.target.value)}
+                          placeholder="Название статьи OPEX (например, Логистика)"
+                          className="w-56 px-2.5 py-1 text-xs bg-white border border-blue-300 rounded-md focus:outline-none"
+                          autoFocus
+                        />
+                        <input
+                          type="text"
+                          value={newRowFormula}
+                          onChange={(e) => setNewRowFormula(e.target.value)}
+                          placeholder="Формула DSL, напр.: max(revenue * 0.03, 1.0)"
+                          className="flex-1 min-w-[240px] px-2.5 py-1 text-xs font-mono bg-white border border-blue-300 rounded-md focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (newRowName.trim() && newRowFormula.trim()) {
+                              onAddManualOpex(newRowName.trim(), newRowFormula.trim());
+                              setAddingKind(null);
+                            }
+                          }}
+                          className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 rounded-md cursor-pointer"
+                        >
+                          Добавить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddingKind(null)}
+                          className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+
+                {!collapsed['opex'] &&
+                  displayProject.opex
+                    .filter((o) => matchesSearch(o.name) || matchesSearch(o.category))
+                    .map((item) => {
+                      const vals =
+                        displayComputed.opexByItem[item.id] ?? Array(PERIODS.length).fill(0);
+                      const oldVals =
+                        computed.opexByItem[item.id] ?? Array(PERIODS.length).fill(0);
+                      const isNewlyAdded =
+                        hasDiff && !project.opex.some((orig) => orig.id === item.id);
+                      const rowDiff = findRowDiff('opex', item.id);
+                      const total = vals.reduce((a, b) => a + b, 0);
+                      const audit = auditByRow[item.id];
+                      const upstream = extractFormulaIdentifiers(item.formula);
+
+                      return (
+                        <tr
+                          key={item.id}
+                          className={`h-9 hover:bg-slate-50/90 transition-colors ${
+                            isNewlyAdded
+                              ? 'bg-emerald-50/60'
+                              : item.origin === 'ai_proposed'
+                                ? 'bg-violet-50/50'
+                                : ''
+                          }`}
+                        >
+                          <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`truncate text-slate-800 ${
+                                    audit ? 'audit-underline' : ''
+                                  }`}
+                                >
+                                  {item.name}
+                                </span>
+                                <span className="text-[10px] font-mono text-emerald-700 shrink-0">
+                                  fx
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {item.sourceRef && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenSourceRef(item.sourceRef!)}
+                                    title={`Источник: ${item.sourceRef.docName}, стр. ${item.sourceRef.page}`}
+                                    className="p-0.5 text-slate-400 hover:text-blue-700 cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {rowDiff && (
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => onAcceptDiff(rowDiff.id)}
+                                      title="Принять правку"
+                                      className="p-0.5 text-emerald-700 hover:bg-emerald-100 rounded cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onRejectDiff(rowDiff.id)}
+                                      title="Отклонить правку"
+                                      className="p-0.5 text-red-700 hover:bg-red-100 rounded cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-2 text-slate-500 border-r border-slate-200 whitespace-nowrap">
+                            НДС {item.vatRate}%
+                          </td>
+                          {vals.map((val, qIdx) => {
+                            const oldVal = oldVals[qIdx] ?? 0;
+                            const changed =
+                              hasDiff && (isNewlyAdded || Math.abs(val - oldVal) > 0.02);
+                            const isSelected =
+                              selectedCell?.rowId === item.id &&
+                              selectedCell?.quarterIndex === qIdx;
+
+                            return (
+                              <td
+                                key={qIdx}
+                                onClick={(e) =>
+                                  handleSelectWithMulti(
+                                    {
+                                      section: 'opex',
+                                      rowId: item.id,
+                                      rowName: item.name,
+                                      quarterIndex: qIdx,
+                                      value: val,
+                                      origin: item.origin,
+                                      formula: item.formula,
+                                      unit: 'млн ₽',
+                                      sourceRef: item.sourceRef,
+                                      upstreamIds: upstream,
+                                    },
+                                    e
+                                  )
+                                }
+                                className={`px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 cursor-pointer select-none ${
+                                  isSelected ? 'ring-2 ring-inset ring-blue-600 bg-blue-50/40' : ''
+                                } ${changed ? 'bg-emerald-50/70' : ''}`}
+                              >
+                                {changed ? (
+                                  <div className="flex flex-col items-end leading-tight py-0.5">
+                                    {!isNewlyAdded && (
+                                      <span className="text-[10px] line-through text-red-600/80">
+                                        {formatNumberRu(oldVal, 1)}
+                                      </span>
+                                    )}
+                                    <span className="text-emerald-800 font-semibold">
+                                      {formatNumberRu(val, 1)}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className={getCellTextColor(item.origin, val)}>
+                                    {formatNumberRu(val, 1)}
+                                  </span>
+                                )}
+                              </td>
+                            );
+                          })}
+                          <td className="px-3 text-right font-mono tabular-nums font-semibold text-slate-900 bg-slate-50/60">
+                            {formatNumberRu(total, 1)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+
+                {/* OPEX Total Row */}
+                {!collapsed['opex'] && (
+                  <tr className="h-9 bg-slate-50 font-semibold border-t border-slate-300/80">
+                    <td className="sticky left-0 bg-slate-50 px-3 border-r border-slate-200 text-slate-900">
+                      Итого OPEX (без НДС)
+                    </td>
+                    <td className="px-2 text-slate-500 font-normal border-r border-slate-200">
+                      млн ₽
+                    </td>
+                    {displayComputed.opexTotalExclVat.map((val, qIdx) => (
+                      <td
+                        key={qIdx}
+                        className="px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 text-slate-900"
+                      >
+                        {formatNumberRu(val, 1)}
+                      </td>
+                    ))}
+                    <td className="px-3 text-right font-mono tabular-nums text-slate-900 bg-slate-100/80">
+                      {formatNumberRu(displayComputed.kpis.totalOpex, 1)}
+                    </td>
+                  </tr>
+                )}
+              </>
+            )}
+
+            {/* ==================== LAYER 3: CASHFLOW (CORE ENGINE) ==================== */}
+            {showCashflow && (
+              <>
+                <tr className="bg-slate-100/90 hover:bg-slate-100">
+                  <td
+                    colSpan={PERIODS.length + 3}
+                    className="px-3 py-1.5 font-semibold text-slate-900"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup('cashflow')}
+                      className="flex items-center gap-1.5 w-full text-left cursor-pointer"
+                    >
+                      {collapsed['cashflow'] ? (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>Слой 3 · CashFlow / БДДС (детерминированное ядро)</span>
+                    </button>
+                  </td>
+                </tr>
+
+                {!collapsed['cashflow'] &&
+                  cashflowRows
+                    .filter((r) => matchesSearch(r.name))
+                    .map((row) => {
+                      const total = row.isTotalLast
+                        ? row.values[row.values.length - 1]
+                        : row.isPercent
+                          ? displayComputed.kpis.avgEbitdaMargin
+                          : row.values.reduce((a, b) => a + b, 0);
+                      const audit = auditByRow[row.id];
+
+                      return (
+                        <tr
+                          key={row.id}
+                          className={`h-9 hover:bg-slate-50 transition-colors ${
+                            row.bgClass ?? ''
+                          } ${row.isBold ? 'font-semibold' : ''}`}
+                        >
+                          <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`truncate text-slate-900 ${
+                                  audit
+                                    ? audit.severity === 'error'
+                                      ? 'audit-underline-error'
+                                      : 'audit-underline'
+                                    : ''
+                                }`}
+                              >
+                                {row.name}
+                              </span>
+                              {audit && (
+                                <AlertTriangle
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    audit.severity === 'error' ? 'text-red-600' : 'text-amber-600'
+                                  }`}
+                                />
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2 text-slate-500 font-normal border-r border-slate-200 whitespace-nowrap">
+                            {row.isPercent ? '%' : row.id === 'cf_volume' ? 'тыс. ед.' : 'млн ₽'}
+                          </td>
+                          {row.values.map((val, qIdx) => {
+                            const oldVal = row.oldValues[qIdx] ?? val;
+                            const changed = hasDiff && Math.abs(val - oldVal) > 0.05;
+                            const isSelected =
+                              selectedCell?.rowId === row.id &&
+                              selectedCell?.quarterIndex === qIdx;
+
+                            return (
+                              <td
+                                key={qIdx}
+                                onClick={(e) =>
+                                  handleSelectWithMulti(
+                                    {
+                                      section: 'cashflow',
+                                      rowId: row.id,
+                                      rowName: row.name,
+                                      quarterIndex: qIdx,
+                                      value: val,
+                                      origin: row.origin,
+                                      formula: row.formula,
+                                      unit: row.isPercent ? '%' : 'млн ₽',
+                                      upstreamIds: row.upstreamIds,
+                                    },
+                                    e
+                                  )
+                                }
+                                className={`px-2.5 text-right font-mono tabular-nums border-r border-slate-200/70 cursor-pointer select-none ${
+                                  isSelected ? 'ring-2 ring-inset ring-blue-600 bg-blue-50/40' : ''
+                                } ${changed ? 'bg-amber-50/60' : ''}`}
+                              >
+                                <span className={getCellTextColor(row.origin, val)}>
+                                  {row.isPercent
+                                    ? `${formatNumberRu(val, 1)}%`
+                                    : formatNumberRu(val, 1)}
+                                </span>
+                              </td>
+                            );
+                          })}
+                          <td className="px-3 text-right font-mono tabular-nums font-semibold bg-slate-100/60">
+                            <span className={total < -0.005 ? 'text-red-700' : 'text-slate-900'}>
+                              {row.isPercent
+                                ? `${formatNumberRu(total, 1)}%`
+                                : formatNumberRu(total, 1)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+              </>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
