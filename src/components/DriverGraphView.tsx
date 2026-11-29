@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { FileText, ArrowUpRight, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
-import { ComputedModelResult, FinancialProject } from '../types/model';
-import { extractFormulaIdentifiers } from '../engine/safeFormula';
-import { formatNumberRu } from '../engine/calcEngine';
+import { ComputedModelResult, FinancialProject } from '../../shared/contracts/model';
+import { extractFormulaIdentifiers } from '../utils/formulaDisplay';
+import { formatNumberRu } from '../utils/formatters';
 
 interface DriverGraphViewProps {
   project: FinancialProject;

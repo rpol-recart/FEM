@@ -9,11 +9,7 @@ import {
   Trash2,
   Loader2,
   FileText,
-  Mail,
-  Scale,
   ArrowRight,
-  ChevronDown,
-  ChevronRight,
   CheckCircle2,
   Sparkles,
   X,
@@ -24,15 +20,26 @@ import {
   KnowledgeStorePublicView,
   OntologyEntityKind,
   OntologyRelationType,
-} from '../types/knowledge';
-import { FinancialProject } from '../types/model';
-import { formatNumberRu } from '../engine/calcEngine';
+} from '../../shared/contracts/knowledge';
+import { FinancialProject } from '../../shared/contracts/model';
+import type { KnowledgeIngestRequest } from '../../shared/contracts/api';
+import { apiClient } from '../api/client';
 import { ExcelKnowledgeWizardModal } from './ExcelKnowledgeWizardModal';
 import {
   ReadableFormula,
   VisualFormulaEditor,
   buildParamNamesMap,
 } from './FormulaDisplay';
+import {
+  CATEGORY_LABELS,
+  ENTITY_KIND_LABELS,
+  RELATION_TYPE_LABELS,
+  KbSubTab,
+  fileToBase64,
+} from '../features/knowledge/constants';
+import { PastProjectsTab } from '../features/knowledge/PastProjectsTab';
+import { DocumentsTab } from '../features/knowledge/DocumentsTab';
+import { SearchConsoleTab } from '../features/knowledge/SearchConsoleTab';
 
 interface DemoTemplate {
   id: string;
@@ -48,54 +55,6 @@ interface KnowledgeBaseViewProps {
   project: FinancialProject;
   onAskAgentWithPrompt: (prompt: string) => void;
   onNotify: (msg: string) => void;
-}
-
-type KbSubTab = 'ontology' | 'projects' | 'documents' | 'search';
-
-const CATEGORY_LABELS: Record<KnowledgeDocCategory, string> = {
-  methodology: 'Методичка / Регламент',
-  letter: 'Служебное письмо',
-  past_excel_project: 'Прошлый Excel-проект',
-  benchmark: 'Справочник нормативов',
-};
-
-const ENTITY_KIND_LABELS: Record<OntologyEntityKind, string> = {
-  equipment: 'Оборудование',
-  process: 'Передел / Процесс',
-  driver: 'Драйвер',
-  cost_item: 'Статья CAPEX/OPEX',
-  tax_rule: 'Правило / Налог',
-  benchmark: 'Норматив',
-  project_case: 'Кейс',
-};
-
-const RELATION_TYPE_LABELS: Record<OntologyRelationType, string> = {
-  drives: 'определяет драйвер',
-  requires_opex: 'требует OPEX',
-  requires_capex: 'требует CAPEX',
-  governed_by: 'регулируется правилом',
-  benchmark_for: 'бенчмарк для',
-  derived_from: 'выводится из',
-};
-
-const PRESET_QUERIES = [
-  'Запрет двойной индексации OPEX и ставка налога на прибыль',
-  'Какие статьи OPEX и CAPEX обязательны при вводе электропечи ДСП-120?',
-  'Удельный расход электроэнергии, вскрыша и НДПИ для ГОК',
-  'Нормативы ТОиР, амортизации и страхования промышленного оборудования',
-];
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? '');
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
-    reader.readAsDataURL(file);
-  });
 }
 
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
@@ -156,9 +115,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     setIsLoading(true);
     setError(null);
     try {
-      const resp = await fetch('/api/knowledge');
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось загрузить базу знаний');
+      const data = await apiClient.knowledge.overview();
       setStore(data.store);
       setDemoTemplates(data.demoTemplates ?? []);
     } catch (err) {
@@ -205,7 +162,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     setError(null);
     setLastIngestSummary(null);
     try {
-      let body: Record<string, unknown>;
+      let body: KnowledgeIngestRequest;
       if (override) {
         body = override;
       } else {
@@ -237,13 +194,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         };
       }
 
-      const resp = await fetch('/api/knowledge/ingest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка индексации документа');
+      const data = await apiClient.knowledge.ingest(body);
 
       setStore(data.store);
       const summary = `Проиндексировано «${data.document.name}»: ${data.chunksIndexed} фрагментов RAG (${data.embeddedCount} векторов), +${data.addedEntities.length} узлов и +${data.addedRelations.length} связей онтологии${
@@ -273,13 +224,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     setIsSearching(true);
     setError(null);
     try {
-      const resp = await fetch('/api/knowledge/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, project }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка поиска');
+      const data = await apiClient.knowledge.query({ query: q, project });
       setSearchResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка поиска по базе знаний');
@@ -292,20 +237,14 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     e.preventDefault();
     if (!newEntName.trim() || !newEntDesc.trim()) return;
     try {
-      const resp = await fetch('/api/knowledge/ontology/entity', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: newEntName.trim(),
-          kind: newEntKind,
-          industry: newEntIndustry.trim() || 'Общекорпоративная методология',
-          typicalRange: newEntRange.trim() || undefined,
-          dslFormulaTemplate: newEntFormula.trim() || undefined,
-          description: newEntDesc.trim(),
-        }),
+      const data = await apiClient.knowledge.createEntity({
+        name: newEntName.trim(),
+        kind: newEntKind,
+        industry: newEntIndustry.trim() || 'Общекорпоративная методология',
+        typicalRange: newEntRange.trim() || undefined,
+        dslFormulaTemplate: newEntFormula.trim() || undefined,
+        description: newEntDesc.trim(),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error);
       setStore(data.store);
       setNewEntName('');
       setNewEntRange('');
@@ -322,19 +261,13 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     e.preventDefault();
     if (!newRelSource || !newRelTarget || !newRelLabel.trim()) return;
     try {
-      const resp = await fetch('/api/knowledge/ontology/relation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sourceId: newRelSource,
-          targetId: newRelTarget,
-          relationType: newRelType,
-          label: newRelLabel.trim(),
-          formulaHint: newRelFormula.trim() || undefined,
-        }),
+      const data = await apiClient.knowledge.createRelation({
+        sourceId: newRelSource,
+        targetId: newRelTarget,
+        relationType: newRelType,
+        label: newRelLabel.trim(),
+        formulaHint: newRelFormula.trim() || undefined,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error);
       setStore(data.store);
       setNewRelLabel('');
       setNewRelFormula('');
@@ -347,9 +280,8 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
   const handleDeleteDoc = async (docId: string, docName: string) => {
     try {
-      const resp = await fetch(`/api/knowledge/document/${docId}`, { method: 'DELETE' });
-      const data = await resp.json();
-      if (resp.ok && data.store) {
+      const data = await apiClient.knowledge.deleteDocument(docId);
+      if (data.store) {
         setStore(data.store);
         onNotify(`Документ «${docName}» удален из базы знаний`);
       }
@@ -360,11 +292,8 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
   const handleDeleteRelation = async (relId: string) => {
     try {
-      const resp = await fetch(`/api/knowledge/ontology/relation/${relId}`, {
-        method: 'DELETE',
-      });
-      const data = await resp.json();
-      if (resp.ok && data.store) {
+      const data = await apiClient.knowledge.deleteRelation(relId);
+      if (data.store) {
         setStore(data.store);
         onNotify('Связь удалена из онтологии');
       }
@@ -459,7 +388,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
               </div>
               <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
                 Все агенты (Методолог, Парсер смет и Аудитор) автоматически подтягивают связи из онтологии,
-                регламенты и письма через векторный RAG (gemini-embedding-2) и бенчмарки прошлых Excel-моделей.
+                регламенты и письма через векторный RAG и бенчмарки прошлых Excel-моделей.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1225,414 +1154,39 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
         {/* ==================== SUBTAB 2: PAST EXCEL PROJECTS MEMORY ==================== */}
         {subTab === 'projects' && store && (
-          <div className="space-y-3">
-            <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-semibold text-emerald-950">
-                  Загрузите Excel-модель старого проекта — агент разберет её вместе с вами
-                </div>
-                <div className="text-[11px] text-emerald-900/80 mt-0.5">
-                  Прочитаем все листы и формулы, обсудим НДС/нормативы и сохраним знания для расчёта новых проектов.
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setExcelWizardOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer shrink-0"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Загрузить и разобрать Excel (.xlsx)</span>
-              </button>
-            </div>
-            {store.pastProjects.map((pp) => (
-              <div
-                key={pp.id}
-                className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
-                      <h3 className="text-sm font-semibold text-slate-900">{pp.name}</h3>
-                      <span className="text-[11px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
-                        {pp.year}
-                      </span>
-                      <span className="text-[11px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
-                        {pp.industry}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
-                      Файл: <span className="font-mono text-slate-700">{pp.sourceFileName}</span> · Листы:{' '}
-                      {pp.sheets.join(', ')}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onAskAgentWithPrompt(
-                        `Сравни текущую модель «${project.name}» с прошлым Excel-проектом «${pp.name}» (${pp.sourceFileName}): проверь удельный CAPEX, маржинальность EBITDA, формулы OPEX и учтены ли уроки прошлого проекта.`
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer shrink-0"
-                  >
-                    <Scale className="w-3.5 h-3.5" />
-                    <span>Сравнить с текущей моделью</span>
-                  </button>
-                </div>
-
-                {/* Historical KPIs */}
-                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">CAPEX (факт)</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                      {formatNumberRu(pp.capexMln, 0)} млн ₽
-                    </div>
-                  </div>
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">Выручка / год</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                      {formatNumberRu(pp.annualRevenueMln, 0)} млн ₽
-                    </div>
-                  </div>
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">OPEX / год</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                      {formatNumberRu(pp.annualOpexMln, 0)} млн ₽
-                    </div>
-                  </div>
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">EBITDA margin</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
-                      {formatNumberRu(pp.ebitdaMarginPct, 1)}%
-                    </div>
-                  </div>
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">IRR</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-blue-700 mt-0.5">
-                      {pp.irrPct !== null ? `${formatNumberRu(pp.irrPct, 1)}%` : '—'}
-                    </div>
-                  </div>
-                  <div className="p-2 bg-slate-50 rounded-md border border-slate-200/70">
-                    <div className="text-[10px] text-slate-500">Окупаемость</div>
-                    <div className="text-xs font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                      {pp.paybackYears !== null ? `${formatNumberRu(pp.paybackYears, 1)} г.` : '—'}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Benchmarks + Extracted Excel Formulas + Lessons */}
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
-                  <div className="p-2.5 bg-slate-50/70 border border-slate-200/70 rounded-lg space-y-1.5">
-                    <div className="text-[11px] font-semibold text-slate-700">
-                      Удельные нормативы и бенчмарки
-                    </div>
-                    <div className="divide-y divide-slate-200/60">
-                      {pp.keyBenchmarks.map((b, idx) => (
-                        <div key={idx} className="py-1 flex items-center justify-between gap-2">
-                          <span className="text-slate-600">{b.metric}</span>
-                          <span className="font-mono font-semibold text-slate-900 shrink-0">
-                            {b.value} <span className="font-normal text-slate-500">{b.unit}</span>
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 bg-slate-50/70 border border-slate-200/70 rounded-lg space-y-1.5">
-                    <div className="text-[11px] font-semibold text-slate-700">
-                      Извлеченные формулы Excel ({pp.extractedFormulas.length})
-                    </div>
-                    <div className="space-y-1.5">
-                      {pp.extractedFormulas.slice(0, 4).map((f, idx) => (
-                        <div key={idx} className="text-[11px]">
-                          <div className="text-slate-700 font-medium">
-                            {f.label}{' '}
-                            <span className="text-[10px] font-mono text-slate-400">
-                              ({f.sheet}!{f.cell})
-                            </span>
-                          </div>
-                          <div className="font-mono text-[10.5px] text-emerald-800 bg-white border border-slate-200 px-1.5 py-0.5 rounded mt-0.5 break-all">
-                            {f.formula}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 bg-amber-50/50 border border-amber-200/70 rounded-lg space-y-1.5">
-                    <div className="text-[11px] font-semibold text-amber-950">
-                      Уроки реализации (План-Факт)
-                    </div>
-                    <ul className="space-y-1 text-[11px] text-amber-950/90 list-disc pl-4">
-                      {pp.lessonsLearned.map((l, idx) => (
-                        <li key={idx} className="leading-snug">
-                          {l}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
+          <PastProjectsTab
+            projectName={project.name}
+            pastProjects={store.pastProjects}
+            onOpenExcelWizard={() => setExcelWizardOpen(true)}
+            onAskAgentWithPrompt={onAskAgentWithPrompt}
+          />
         )}
 
         {/* ==================== SUBTAB 3: RAG DOCUMENTS (METHODOLOGIES & LETTERS) ==================== */}
         {subTab === 'documents' && store && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  ['all', 'Все источники'],
-                  ['methodology', 'Методички'],
-                  ['letter', 'Письма и протоколы'],
-                  ['past_excel_project', 'Excel-проекты'],
-                  ['benchmark', 'Нормативы'],
-                ] as Array<['all' | KnowledgeDocCategory, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setDocCategoryFilter(key)}
-                  className={`px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
-                    docCategoryFilter === key
-                      ? 'bg-slate-900 text-white border-slate-900 font-medium'
-                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-2.5">
-              {filteredDocs.map((doc) => {
-                const isOpen = expandedDocs[doc.id] ?? false;
-                return (
-                  <div
-                    key={doc.id}
-                    className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedDocs((prev) => ({ ...prev, [doc.id]: !prev[doc.id] }))
-                        }
-                        className="flex items-start gap-2 text-left min-w-0 flex-1 cursor-pointer"
-                      >
-                        {isOpen ? (
-                          <ChevronDown className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
-                        ) : (
-                          <ChevronRight className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {doc.category === 'letter' ? (
-                              <Mail className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                            ) : doc.category === 'past_excel_project' ? (
-                              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                            ) : (
-                              <FileText className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                            )}
-                            <span className="text-xs font-semibold text-slate-900">
-                              {doc.name}
-                            </span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                              {CATEGORY_LABELS[doc.category]}
-                            </span>
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {doc.chunkCount} чанков RAG · +{doc.extractedRelationsCount} связей
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-600 mt-1">{doc.summary}</p>
-                        </div>
-                      </button>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-[11px] text-slate-400 font-mono">
-                          {doc.uploadedAt}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteDoc(doc.id, doc.name)}
-                          className="p-1 text-slate-300 hover:text-red-600 cursor-pointer"
-                          title="Удалить из базы знаний"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {isOpen && doc.previewChunks && doc.previewChunks.length > 0 && (
-                      <div className="pl-6 pt-2 border-t border-slate-100 space-y-2">
-                        <div className="text-[11px] font-semibold text-slate-500">
-                          Проиндексированные фрагменты (RAG Chunks)
-                        </div>
-                        {doc.previewChunks.map((ch) => (
-                          <div
-                            key={ch.id}
-                            className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-md text-xs space-y-1"
-                          >
-                            <div className="font-semibold text-slate-800">{ch.sectionTitle}</div>
-                            <div className="text-slate-600 leading-relaxed whitespace-pre-wrap">
-                              {ch.text}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <DocumentsTab
+            documents={filteredDocs}
+            docCategoryFilter={docCategoryFilter}
+            onChangeCategoryFilter={setDocCategoryFilter}
+            expandedDocs={expandedDocs}
+            onToggleExpandDoc={(docId) =>
+              setExpandedDocs((prev) => ({ ...prev, [docId]: !prev[docId] }))
+            }
+            onDeleteDoc={handleDeleteDoc}
+          />
         )}
 
         {/* ==================== SUBTAB 4: HYBRID SEARCH TEST CONSOLE ==================== */}
         {subTab === 'search' && (
-          <div className="space-y-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-              <div>
-                <div className="text-xs font-semibold text-slate-900">
-                  Проверка гибридного поиска (Векторный RAG + Обход Онтологии + Прошлые Excel-проекты)
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  Проверьте, какой именно контекст из базы знаний получат агенты при ответе на ваш вопрос по проекту «{project.name}»
-                </div>
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleRunSearch();
-                }}
-                className="flex items-center gap-2"
-              >
-                <div className="relative flex-1">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Например: правила индексации OPEX, ставка налога на прибыль, расход электроэнергии ДСП..."
-                    className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-600"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={isSearching || !searchQuery.trim()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer"
-                >
-                  {isSearching ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Search className="w-3.5 h-3.5" />
-                  )}
-                  <span>Найти контекст</span>
-                </button>
-              </form>
-
-              <div className="flex flex-wrap gap-1.5">
-                {PRESET_QUERIES.map((pq) => (
-                  <button
-                    key={pq}
-                    type="button"
-                    onClick={() => handleRunSearch(pq)}
-                    className="px-2.5 py-1 text-[11px] text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer transition-colors"
-                  >
-                    {pq}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {searchResult && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                {/* RAG Vector Matches */}
-                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                  <div className="text-xs font-semibold text-slate-900">
-                    1. Найденные фрагменты RAG ({searchResult.ragMatches.length})
-                  </div>
-                  {searchResult.ragMatches.length === 0 ? (
-                    <div className="text-xs text-slate-500">Релевантных фрагментов не найдено.</div>
-                  ) : (
-                    <div className="space-y-2">
-                      {searchResult.ragMatches.map((m) => (
-                        <div
-                          key={m.chunkId}
-                          className="p-3 bg-slate-50 border border-slate-200/80 rounded-lg space-y-1 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-900">{m.sectionTitle}</span>
-                            <span className="font-mono text-[10.5px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded-xs shrink-0">
-                              {m.score}% · {m.matchMode === 'hybrid' ? 'Вектор+Лексика' : 'Лексика'}
-                            </span>
-                          </div>
-                          <p className="text-slate-700 leading-relaxed">{m.text}</p>
-                          <div className="text-[10.5px] text-slate-400">
-                            {CATEGORY_LABELS[m.category]} · {m.docName}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Activated Ontology + Past Projects */}
-                <div className="lg:col-span-5 space-y-4">
-                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                    <div className="text-xs font-semibold text-slate-900">
-                      2. Активированные связи онтологии ({searchResult.matchedRelations.length})
-                    </div>
-                    <div className="space-y-1.5">
-                      {searchResult.matchedRelations.map((r) => (
-                        <div
-                          key={r.id}
-                          className="p-2 bg-violet-50/50 border border-violet-200/80 rounded-md text-xs space-y-0.5"
-                        >
-                          <div className="font-semibold text-slate-900">
-                            {r.sourceName} → {r.targetName}
-                          </div>
-                          <div className="text-[11px] text-slate-600">{r.label}</div>
-                          {r.formulaHint && (
-                            <div className="pt-0.5">
-                              <ReadableFormula
-                                formula={r.formulaHint}
-                                paramNames={paramNamesMap}
-                                allowRawToggle
-                              />
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                    <div className="text-xs font-semibold text-slate-900">
-                      3. Похожие прошлые Excel-проекты ({searchResult.matchedPastProjects.length})
-                    </div>
-                    <div className="space-y-2">
-                      {searchResult.matchedPastProjects.map((pp) => (
-                        <div
-                          key={pp.id}
-                          className="p-2.5 bg-emerald-50/50 border border-emerald-200/80 rounded-md text-xs space-y-1"
-                        >
-                          <div className="font-semibold text-slate-900">{pp.name}</div>
-                          <div className="font-mono text-[11px] text-slate-700">
-                            CAPEX {formatNumberRu(pp.capexMln, 0)} млн ₽ · EBITDA {pp.ebitdaMarginPct}% · IRR{' '}
-                            {pp.irrPct ?? '—'}%
-                          </div>
-                          <div className="text-[10.5px] text-slate-500">{pp.sourceFileName}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+          <SearchConsoleTab
+            projectName={project.name}
+            searchQuery={searchQuery}
+            onChangeSearchQuery={setSearchQuery}
+            isSearching={isSearching}
+            searchResult={searchResult}
+            paramNamesMap={paramNamesMap}
+            onRunSearch={handleRunSearch}
+          />
         )}
       </div>
 

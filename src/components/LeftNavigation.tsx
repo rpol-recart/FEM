@@ -10,7 +10,7 @@ import {
   Network,
   BookOpen,
 } from 'lucide-react';
-import { FinancialProject } from '../types/model';
+import { FinancialProject } from '../../shared/contracts/model';
 
 export type NavSectionKey = 'all' | 'parameters' | 'capex' | 'opex' | 'cashflow';
 export type CenterViewMode = 'table' | 'graph' | 'dashboard' | 'knowledge';

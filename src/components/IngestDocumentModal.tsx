@@ -18,8 +18,9 @@ import {
   ProposedChange,
   SourceDocument,
   SourceReference,
-} from '../types/model';
-import { formatNumberRu } from '../engine/calcEngine';
+} from '../../shared/contracts/model';
+import { formatNumberRu } from '../utils/formatters';
+import { apiClient } from '../api/client';
 import {
   DEMO_DOCUMENTS,
   DemoDocumentTemplate,
@@ -143,21 +144,13 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
     setIsParsing(true);
     setError(null);
     try {
-      const resp = await fetch('/api/agent/ingest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: fileName.trim() || 'Смета_подрядчика.txt',
-          mimeType: fileMime ?? undefined,
-          base64Data: fileBase64 ?? undefined,
-          textContent: textContent.trim() || undefined,
-          project,
-        }),
+      const data = await apiClient.agent.ingest({
+        fileName: fileName.trim() || 'Смета_подрядчика.txt',
+        mimeType: fileMime ?? undefined,
+        base64Data: fileBase64 ?? undefined,
+        textContent: textContent.trim() || undefined,
+        project,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Не удалось разобрать документ.');
-      }
 
       const doc: SourceDocument = data.document;
       const changes: ProposedChange[] = Array.isArray(data.proposedChanges)

@@ -1,4 +1,4 @@
-import { FinancialProject } from '../types/model';
+import { FinancialProject } from '../../shared/contracts/model';
 
 export interface DemoDocumentTemplate {
   id: string;

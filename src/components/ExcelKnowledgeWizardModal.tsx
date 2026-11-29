@@ -18,8 +18,9 @@ import {
   KnowledgeStorePublicView,
   OntologyEntityKind,
   OntologyRelationType,
-} from '../types/knowledge';
+} from '../../shared/contracts/knowledge';
 import { ReadableFormula } from './FormulaDisplay';
+import { apiClient } from '../api/client';
 
 const ENTITY_KIND_LABELS: Record<OntologyEntityKind, string> = {
   equipment: 'Оборудование',
@@ -123,13 +124,7 @@ export const ExcelKnowledgeWizardModal: React.FC<ExcelKnowledgeWizardModalProps>
     setIsAnalyzing(true);
     setError(null);
     try {
-      const resp = await fetch('/api/knowledge/excel/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось разобрать Excel-файл');
+      const data = await apiClient.knowledge.excelAnalyze(payload);
 
       setDraft(data.draft);
       setAgentQuestions(data.agentQuestions ?? []);
@@ -180,17 +175,14 @@ export const ExcelKnowledgeWizardModal: React.FC<ExcelKnowledgeWizardModalProps>
     setIsRefining(true);
 
     try {
-      const resp = await fetch('/api/knowledge/excel/refine', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          draft,
-          userMessage: msg,
-          history: nextHistory.map((m) => ({ sender: m.sender, text: m.text })),
-        }),
+      const data = await apiClient.knowledge.excelRefine({
+        draft,
+        userMessage: msg,
+        history: nextHistory.map((m) => ({
+          sender: m.sender === 'user' ? 'user' : 'agent',
+          text: m.text,
+        })),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка обновления разбора');
 
       setDraft(data.updatedDraft);
       setChatHistory((prev) => [
@@ -216,13 +208,7 @@ export const ExcelKnowledgeWizardModal: React.FC<ExcelKnowledgeWizardModalProps>
     setIsCommitting(true);
     setError(null);
     try {
-      const resp = await fetch('/api/knowledge/excel/commit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ draft }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка сохранения в базу знаний');
+      const data = await apiClient.knowledge.excelCommit({ draft });
 
       const summary = `Excel-проект «${data.pastProject.name}» сохранен: +${data.addedEntitiesCount} узлов, +${data.addedRelationsCount} связей онтологии, ${data.chunksIndexed} фрагментов RAG (${data.embeddedCount} векторов).`;
       onCommitted(data.store, summary);

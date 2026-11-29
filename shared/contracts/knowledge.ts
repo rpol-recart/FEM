@@ -188,3 +188,12 @@ export interface ExcelReviewDraft {
   sections: Array<{ sectionTitle: string; text: string; selected: boolean }>;
 }
 
+export interface DemoKnowledgeUploadTemplate {
+  id: string;
+  title: string;
+  fileName: string;
+  category: KnowledgeDocCategory;
+  industry: string;
+  description: string;
+  textContent: string;
+}

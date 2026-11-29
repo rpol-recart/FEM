@@ -1,15 +1,11 @@
 import {
   ComputedModelResult,
+  DiffKpiImpact,
   FinancialProject,
   PERIODS,
   ProposedChange,
-} from '../types/model';
-import {
-  applyProposedChangesToProject,
-  computeFinancialModel,
-  formatDeltaRu,
-  formatNumberRu,
-} from '../engine/calcEngine';
+} from '../../shared/contracts/model';
+import { formatDeltaRu, formatNumberRu } from './formatters';
 
 export interface DiffPreviewDetail {
   sectionLabel: string;
@@ -24,12 +20,7 @@ export interface DiffPreviewDetail {
   afterFormula?: string | null;
   afterVolumeFormula?: string | null;
   isNewItem: boolean;
-  kpiImpact: {
-    deltaNpv: number;
-    deltaOpex: number;
-    deltaCapex: number;
-    deltaRevenue: number;
-  } | null;
+  kpiImpact: DiffKpiImpact | null;
 }
 
 function formatQuarterArray(arr: number[], unit = 'млн ₽'): string {
@@ -73,29 +64,11 @@ export function buildDiffPreviewDetail(
   diff: ProposedChange,
   project: FinancialProject,
   baseComputed: ComputedModelResult,
-  activeScenarioId: string
+  _activeScenarioId: string,
+  diffImpacts?: Record<string, DiffKpiImpact | null>
 ): DiffPreviewDetail {
-  let kpiImpact: DiffPreviewDetail['kpiImpact'] = null;
-  if (diff.status === 'pending') {
-    try {
-      const simulatedProject = applyProposedChangesToProject(
-        project,
-        [{ ...diff, status: 'accepted' }],
-        false
-      );
-      const simScenarioId =
-        diff.type === 'create_scenario' ? `sc_${diff.id}` : activeScenarioId;
-      const simComputed = computeFinancialModel(simulatedProject, simScenarioId);
-      kpiImpact = {
-        deltaNpv: simComputed.kpis.npv - baseComputed.kpis.npv,
-        deltaOpex: simComputed.kpis.totalOpex - baseComputed.kpis.totalOpex,
-        deltaCapex: simComputed.kpis.totalCapex - baseComputed.kpis.totalCapex,
-        deltaRevenue: simComputed.kpis.totalRevenue - baseComputed.kpis.totalRevenue,
-      };
-    } catch {
-      kpiImpact = null;
-    }
-  }
+  const kpiImpact: DiffKpiImpact | null =
+    diff.status === 'pending' ? (diffImpacts?.[diff.id] ?? null) : null;
 
   switch (diff.type) {
     case 'update_opex_formula': {

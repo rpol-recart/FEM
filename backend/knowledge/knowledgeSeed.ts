@@ -4,7 +4,7 @@ import type {
   OntologyEntity,
   OntologyRelation,
   PastProjectRecord,
-} from '../src/types/knowledge';
+} from '../../shared/contracts/knowledge';
 
 export interface KnowledgeStoreData {
   version: number;

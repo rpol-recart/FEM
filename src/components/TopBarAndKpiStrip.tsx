@@ -9,8 +9,8 @@ import {
   GitBranch,
   Plus,
 } from 'lucide-react';
-import { FinancialProject, ModelKPIs } from '../types/model';
-import { formatDeltaRu, formatNumberRu } from '../engine/calcEngine';
+import { FinancialProject, ModelKPIs } from '../../shared/contracts/model';
+import { formatDeltaRu, formatNumberRu } from '../utils/formatters';
 
 interface TopBarAndKpiStripProps {
   projects: FinancialProject[];

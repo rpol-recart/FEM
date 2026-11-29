@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { ComputedModelResult, FinancialProject, PERIODS } from '../src/types/model';
+import { ComputedModelResult, FinancialProject, PERIODS } from '../../shared/contracts/model';
 
 const BLUE_INPUT = 'FF1D4ED8';
 const BLACK_FORMULA = 'FF0F172A';
@@ -7,6 +7,11 @@ const GREEN_LINK = 'FF15803D';
 const HEADER_BG = 'FFF1F5F9';
 const TOTAL_BG = 'FFF8FAFC';
 const BORDER_COLOR = 'FFE2E8F0';
+
+function sanitizeExcelText(value: string): string {
+  if (!value) return '';
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
 
 function colLetter(colIndex1Based: number): string {
   let col = '';
@@ -67,16 +72,16 @@ export async function buildLiveExcelBuffer(
   wb.creator = 'ФЭМ Лаб';
   wb.created = new Date();
 
-  const qCount = PERIODS.length; // 8 quarters: columns C..J (cols 3..10), Total in col K (11)
+  const qCount = PERIODS.length;
   const firstQCol = 3;
-  const lastQCol = firstQCol + qCount - 1; // 10 -> J
-  const totalCol = lastQCol + 1; // 11 -> K
+  const lastQCol = firstQCol + qCount - 1;
+  const totalCol = lastQCol + 1;
   const firstQLet = colLetter(firstQCol);
   const lastQLet = colLetter(lastQCol);
 
   // ======================== SHEET 1: ПАРАМЕТРЫ ========================
   const wsParams = wb.addWorksheet('Параметры', { views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }] });
-  wsParams.getCell('A1').value = `${project.name} — Параметры проекта (Сценарий: ${scenarioName})`;
+  wsParams.getCell('A1').value = sanitizeExcelText(`${project.name} — Параметры проекта (Сценарий: ${scenarioName})`);
   wsParams.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: BLACK_FORMULA } };
 
   const pHeaders = ['Параметр', 'Ед. изм.', ...PERIODS, 'Значение / Ср.'];
@@ -89,9 +94,9 @@ export async function buildLiveExcelBuffer(
   for (const param of project.parameters) {
     paramRowMap[param.id] = rIdx;
     const row = wsParams.getRow(rIdx);
-    row.getCell(1).value = param.name;
+    row.getCell(1).value = sanitizeExcelText(param.name);
     row.getCell(1).font = { name: 'Calibri', size: 10, color: { argb: BLACK_FORMULA } };
-    row.getCell(2).value = param.unit;
+    row.getCell(2).value = sanitizeExcelText(param.unit);
     row.getCell(2).font = { name: 'Calibri', size: 10, color: { argb: 'FF64748B' } };
 
     for (let q = 0; q < qCount; q++) {
@@ -122,7 +127,7 @@ export async function buildLiveExcelBuffer(
 
   // ======================== SHEET 2: CAPEX ========================
   const wsCapex = wb.addWorksheet('CAPEX', { views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }] });
-  wsCapex.getCell('A1').value = `${project.name} — Реестр CAPEX (млн ₽ без НДС)`;
+  wsCapex.getCell('A1').value = sanitizeExcelText(`${project.name} — Реестр CAPEX (млн ₽ без НДС)`);
   wsCapex.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: BLACK_FORMULA } };
 
   const cHeaderRow = wsCapex.getRow(3);
@@ -133,9 +138,9 @@ export async function buildLiveExcelBuffer(
   let cIdx = capexStartRow;
   for (const item of project.capex) {
     const row = wsCapex.getRow(cIdx);
-    row.getCell(1).value = item.name;
+    row.getCell(1).value = sanitizeExcelText(item.name);
     row.getCell(1).font = { name: 'Calibri', size: 10, color: { argb: BLACK_FORMULA } };
-    row.getCell(2).value = `${item.category} (${item.vatRate}%)`;
+    row.getCell(2).value = sanitizeExcelText(`${item.category} (${item.vatRate}%)`);
     row.getCell(2).font = { name: 'Calibri', size: 9, color: { argb: 'FF64748B' } };
 
     const vals = computed.capexByItem[item.id] ?? item.schedule;
@@ -156,7 +161,6 @@ export async function buildLiveExcelBuffer(
   }
   const capexEndRow = Math.max(capexStartRow, cIdx - 1);
 
-  // Total CAPEX excl VAT
   const capexTotalRow = cIdx;
   const rowCapexTot = wsCapex.getRow(capexTotalRow);
   rowCapexTot.getCell(1).value = 'Итого CAPEX (без НДС)';
@@ -179,7 +183,6 @@ export async function buildLiveExcelBuffer(
   totCapexCell.alignment = { horizontal: 'right' };
   applyDataBorders(rowCapexTot, totalCol, true, TOTAL_BG);
 
-  // CAPEX Cash Outflow incl VAT row
   const capexCashRow = capexTotalRow + 1;
   const rowCapexCash = wsCapex.getRow(capexCashRow);
   rowCapexCash.getCell(1).value = 'Оплата CAPEX (с НДС и отсрочкой)';
@@ -199,7 +202,6 @@ export async function buildLiveExcelBuffer(
   rowCapexCash.getCell(totalCol).alignment = { horizontal: 'right' };
   applyDataBorders(rowCapexCash, totalCol);
 
-  // Depreciation row
   const deprRow = capexCashRow + 1;
   const rowDepr = wsCapex.getRow(deprRow);
   rowDepr.getCell(1).value = 'Амортизация основных средств';
@@ -226,7 +228,7 @@ export async function buildLiveExcelBuffer(
 
   // ======================== SHEET 3: OPEX ========================
   const wsOpex = wb.addWorksheet('OPEX', { views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }] });
-  wsOpex.getCell('A1').value = `${project.name} — Реестр OPEX (млн ₽ без НДС)`;
+  wsOpex.getCell('A1').value = sanitizeExcelText(`${project.name} — Реестр OPEX (млн ₽ без НДС)`);
   wsOpex.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: BLACK_FORMULA } };
 
   const oHeaderRow = wsOpex.getRow(3);
@@ -237,9 +239,9 @@ export async function buildLiveExcelBuffer(
   let oIdx = opexStartRow;
   for (const item of project.opex) {
     const row = wsOpex.getRow(oIdx);
-    row.getCell(1).value = item.name;
+    row.getCell(1).value = sanitizeExcelText(item.name);
     row.getCell(1).font = { name: 'Calibri', size: 10, color: { argb: BLACK_FORMULA } };
-    row.getCell(2).value = item.formula;
+    row.getCell(2).value = sanitizeExcelText(item.formula);
     row.getCell(2).font = { name: 'Consolas', size: 9, color: { argb: 'FF475569' } };
 
     const vals = computed.opexByItem[item.id] ?? Array(qCount).fill(0);
@@ -292,14 +294,13 @@ export async function buildLiveExcelBuffer(
 
   // ======================== SHEET 4: CASHFLOW ========================
   const wsCf = wb.addWorksheet('CashFlow', { views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }] });
-  wsCf.getCell('A1').value = `${project.name} — CashFlow / БДДС (Сценарий: ${scenarioName})`;
+  wsCf.getCell('A1').value = sanitizeExcelText(`${project.name} — CashFlow / БДДС (Сценарий: ${scenarioName})`);
   wsCf.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: BLACK_FORMULA } };
 
   const cfHeaderRow = wsCf.getRow(3);
   cfHeaderRow.values = ['Показатель CashFlow', 'Ед. изм.', ...PERIODS, 'Итого'];
   applyHeaderStyle(cfHeaderRow, totalCol);
 
-  // Row 4: Revenue excl VAT
   const setCfNumericRow = (
     rowNum: number,
     label: string,
@@ -417,7 +418,6 @@ export async function buildLiveExcelBuffer(
     `${lastQLet}13`
   );
 
-  // Investment Summary KPIs with live Excel formulas
   wsCf.getCell('A15').value = 'Ключевые инвестиционные показатели (живые формулы)';
   wsCf.getCell('A15').font = { name: 'Calibri', size: 11, bold: true, color: { argb: BLACK_FORMULA } };
 

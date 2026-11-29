@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
+import { BACKEND_CONFIG } from '../config';
 
-export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_MODEL = BACKEND_CONFIG.geminiModel;
 
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -13,7 +14,7 @@ export function getGeminiClient(): GoogleGenAI {
     apiKey,
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': BACKEND_CONFIG.userAgent,
       },
     },
   });

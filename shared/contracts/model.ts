@@ -133,7 +133,7 @@ export interface ComputedRow {
   isBold?: boolean;
   isPercent?: boolean;
   sourceRef?: SourceReference;
-  dependsOn?: string[]; // IDs of upstream params/items
+  dependsOn?: string[];
 }
 
 export interface ModelKPIs {
@@ -160,9 +160,9 @@ export interface DepreciationBreakdownItem {
 
 export interface ComputedModelResult {
   periods: readonly string[];
-  volume: number[]; // тыс. ед. / физ. объем
+  volume: number[];
   volumeByStream: Record<string, number[]>;
-  rampUp: number[]; // %
+  rampUp: number[];
   inflationFactor: number[];
   revenueByStream: Record<string, number[]>;
   revenueExclVat: number[];
@@ -182,7 +182,7 @@ export interface ComputedModelResult {
   ebitdaMargin: number[];
   ebit: number[];
   profitTax: number[];
-  vatBalance: number[]; // negative = outflow (pay to budget), positive = refund
+  vatBalance: number[];
   operatingCashFlow: number[];
   investingCashFlow: number[];
   freeCashFlow: number[];
@@ -213,6 +213,23 @@ export interface WaterfallStep {
   end: number;
   kind: 'positive' | 'negative' | 'subtotal' | 'total';
   detail?: string;
+}
+
+export interface ScenarioComparisonEntry {
+  scenario: ScenarioModifier;
+  calc: ComputedModelResult;
+  npvDelta: number;
+  irrDelta: number | null;
+  fcfTotal: number;
+  baseFcfTotal: number;
+  baseNpv: number;
+}
+
+export interface DiffKpiImpact {
+  deltaNpv: number;
+  deltaOpex: number;
+  deltaCapex: number;
+  deltaRevenue: number;
 }
 
 export interface AuditFinding {
@@ -283,7 +300,7 @@ export interface SelectedCellInfo {
   section: 'parameters' | 'capex' | 'opex' | 'cashflow';
   rowId: string;
   rowName: string;
-  quarterIndex: number | null; // null for Total or scalar param
+  quarterIndex: number | null;
   value: number;
   origin: CellOrigin;
   formula?: string;

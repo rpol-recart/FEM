@@ -5,9 +5,9 @@ import {
   FinancialProject,
   ModelParameter,
   ProposedChange,
-} from '../types/model';
-import { formulaToReadableChips } from '../engine/safeFormula';
-import { formatNumberRu } from '../engine/calcEngine';
+} from '../../shared/contracts/model';
+import { formulaToReadableChips } from '../utils/formulaDisplay';
+import { formatNumberRu } from '../utils/formatters';
 
 export interface ParamMeta {
   id: string;
