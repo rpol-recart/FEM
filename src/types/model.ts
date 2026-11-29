@@ -148,6 +148,16 @@ export interface ModelKPIs {
   avgEbitdaMargin: number;
 }
 
+export interface DepreciationBreakdownItem {
+  itemId: string;
+  name: string;
+  totalCapexExclVat: number;
+  depreciationYears: number;
+  startDeprQ: number;
+  quarterlyDepr: number;
+  values: number[];
+}
+
 export interface ComputedModelResult {
   periods: readonly string[];
   volume: number[]; // тыс. ед. / физ. объем
@@ -157,13 +167,17 @@ export interface ComputedModelResult {
   revenueByStream: Record<string, number[]>;
   revenueExclVat: number[];
   revenueInclVat: number[];
+  revenueOutputVat: number[];
   capexByItem: Record<string, number[]>;
   capexTotalExclVat: number[];
   capexCashOutInclVat: number[];
+  capexInputVat: number[];
   depreciation: number[];
+  depreciationByItem: DepreciationBreakdownItem[];
   opexByItem: Record<string, number[]>;
   opexTotalExclVat: number[];
   opexCashOutInclVat: number[];
+  opexInputVat: number[];
   ebitda: number[];
   ebitdaMargin: number[];
   ebit: number[];
@@ -210,6 +224,7 @@ export interface AuditFinding {
   targetSection?: 'parameters' | 'capex' | 'opex' | 'cashflow';
   targetId?: string;
   suggestedPrompt?: string;
+  knowledgeSource?: string;
 }
 
 export type DiffActionType =
@@ -254,6 +269,13 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   proposalIds?: string[];
+  knowledgeCitations?: Array<{
+    kind: 'rag' | 'ontology' | 'past_project';
+    title: string;
+    detail: string;
+    source: string;
+    score?: number;
+  }>;
   error?: boolean;
 }
 

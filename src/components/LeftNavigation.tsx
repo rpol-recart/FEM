@@ -8,11 +8,12 @@ import {
   GitBranch,
   BarChart3,
   Network,
+  BookOpen,
 } from 'lucide-react';
 import { FinancialProject } from '../types/model';
 
 export type NavSectionKey = 'all' | 'parameters' | 'capex' | 'opex' | 'cashflow';
-export type CenterViewMode = 'table' | 'graph' | 'dashboard';
+export type CenterViewMode = 'table' | 'graph' | 'dashboard' | 'knowledge';
 
 interface LeftNavigationProps {
   project: FinancialProject;
@@ -214,6 +215,19 @@ export const LeftNavigation: React.FC<LeftNavigationProps> = ({
             >
               <BarChart3 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span>Сценарии и дашборд</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectCenterView('knowledge')}
+              className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+                centerView === 'knowledge'
+                  ? 'bg-white text-slate-900 font-semibold shadow-xs border border-slate-200/80'
+                  : 'text-slate-700 hover:bg-slate-200/50'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>База знаний и Онтология</span>
             </button>
           </div>
         </div>

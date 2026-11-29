@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useCallback } from 'react';
-import { Table2, Network, BarChart3 } from 'lucide-react';
+import { Table2, Network, BarChart3, BookOpen } from 'lucide-react';
 import { INITIAL_PROJECTS } from './data/initialModel';
 import {
   applyProposedChangesToProject,
@@ -20,6 +20,7 @@ import { CenterViewMode, LeftNavigation, NavSectionKey } from './components/Left
 import { FinancialGrid } from './components/FinancialGrid';
 import { DriverGraphView } from './components/DriverGraphView';
 import { DashboardScenariosView } from './components/DashboardScenariosView';
+import { KnowledgeBaseView } from './components/KnowledgeBaseView';
 import { RightCopilotPanel, RightPanelTab } from './components/RightCopilotPanel';
 import { IngestDocumentModal } from './components/IngestDocumentModal';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -42,6 +43,11 @@ export default function App() {
   const [prefillDemoDoc, setPrefillDemoDoc] = useState<DemoDocumentTemplate | null>(null);
 
   const [selectedCell, setSelectedCell] = useState<SelectedCellInfo | null>(null);
+  const [focusedRow, setFocusedRow] = useState<{
+    section: 'parameters' | 'capex' | 'opex' | 'cashflow';
+    rowId?: string;
+    seq: number;
+  } | null>(null);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
 
@@ -494,6 +500,9 @@ export default function App() {
         text: data.reply ?? 'Готово.',
         timestamp: formatTimeNow(),
         proposalIds: newProposals.map((p) => p.id),
+        knowledgeCitations: Array.isArray(data.knowledgeCitations)
+          ? data.knowledgeCitations
+          : undefined,
       };
       setMessages((prev) => [...prev, agentMsg]);
     } catch (err) {
@@ -645,10 +654,11 @@ export default function App() {
 
   const handleJumpToRow = (
     section: 'parameters' | 'capex' | 'opex' | 'cashflow',
-    _rowId?: string
+    rowId?: string
   ) => {
-    setActiveSection(section);
+    setActiveSection((prev) => (prev === 'all' || prev === section ? prev : section));
     setCenterView('table');
+    setFocusedRow({ section, rowId, seq: Date.now() });
   };
 
   const activeDocument =
@@ -739,6 +749,18 @@ export default function App() {
                 <BarChart3 className="w-3.5 h-3.5" />
                 <span>Сценарии и дашборд</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setCenterView('knowledge')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  centerView === 'knowledge'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+                <span>База знаний</span>
+              </button>
             </div>
 
             {centerView === 'table' && (
@@ -777,6 +799,7 @@ export default function App() {
               computed={computed}
               previewComputed={previewComputed}
               activeSection={activeSection}
+              focusedRow={focusedRow}
               selectedCell={selectedCell}
               onSelectCell={(info) => {
                 setSelectedCell(info);
@@ -800,6 +823,10 @@ export default function App() {
               onRejectAllDiffs={handleRejectAllDiffs}
               auditFindings={allAuditFindings}
               activeScenarioId={activeScenarioId}
+              onOpenInspector={() => {
+                setRightPanelOpen(true);
+                setRightTab('inspector');
+              }}
             />
           )}
 
@@ -834,6 +861,17 @@ export default function App() {
               onOpenDocument={handleOpenDocument}
             />
           )}
+          {centerView === 'knowledge' && (
+            <KnowledgeBaseView
+              project={activeProject}
+              onAskAgentWithPrompt={(prompt) => {
+                setRightPanelOpen(true);
+                setRightTab('chat');
+                handleSendChat(prompt);
+              }}
+              onNotify={showToast}
+            />
+          )}
         </main>
 
         {/* Collapsible Right Copilot, Audit & Lineage Inspector Panel */}
@@ -842,7 +880,10 @@ export default function App() {
             activeTab={rightTab}
             onChangeTab={setRightTab}
             project={activeProject}
+            previewProject={previewProject}
+            activeScenarioId={activeScenarioId}
             computed={computed}
+            previewComputed={previewComputed}
             messages={messages}
             isSendingChat={isSendingChat}
             onSendChat={handleSendChat}
@@ -867,6 +908,7 @@ export default function App() {
               setUploadModalOpen(true);
             }}
             onApproveAiOrigin={handleApproveAiOrigin}
+            onOpenKnowledgeBase={() => setCenterView('knowledge')}
           />
         )}
       </div>

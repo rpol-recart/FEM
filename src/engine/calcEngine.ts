@@ -1,6 +1,7 @@
 import {
   AuditFinding,
   ComputedModelResult,
+  DepreciationBreakdownItem,
   FinancialProject,
   ModelKPIs,
   PERIODS,
@@ -141,9 +142,37 @@ export function applyProposedChangesToProject(
     includePending ? c.status === 'pending' || c.status === 'accepted' : c.status === 'accepted'
   );
 
+  const findByIdOrName = <T extends { id: string; name: string }>(
+    list: T[],
+    targetId?: string,
+    targetName?: string
+  ): T | undefined => {
+    if (targetId) {
+      const byId = list.find((x) => x.id === targetId);
+      if (byId) return byId;
+      const tLow = targetId.trim().toLowerCase();
+      const byExactName = list.find((x) => x.name.trim().toLowerCase() === tLow);
+      if (byExactName) return byExactName;
+      const byPartial = list.find(
+        (x) =>
+          x.name.toLowerCase().includes(tLow) || tLow.includes(x.name.toLowerCase())
+      );
+      if (byPartial) return byPartial;
+    }
+    if (targetName) {
+      const nLow = targetName.trim().toLowerCase();
+      return list.find(
+        (x) =>
+          x.name.toLowerCase() === nLow ||
+          x.name.toLowerCase().includes(nLow)
+      );
+    }
+    return undefined;
+  };
+
   for (const ch of active) {
-    if (ch.type === 'update_parameter' && ch.targetId && ch.newValue !== undefined) {
-      const param = clone.parameters.find((p) => p.id === ch.targetId);
+    if (ch.type === 'update_parameter' && (ch.targetId || ch.targetName) && ch.newValue !== undefined) {
+      const param = findByIdOrName(clone.parameters, ch.targetId, ch.targetName);
       if (param) {
         param.value = ch.newValue;
         param.origin = ch.status === 'pending' ? 'ai_proposed' : 'input';
@@ -175,15 +204,15 @@ export function applyProposedChangesToProject(
           sourceRef: ch.sourceRef ?? ch.newRevenueItem.sourceRef,
         });
       }
-    } else if (ch.type === 'update_revenue_formula' && ch.targetId && ch.newFormula) {
-      const rev = (clone.revenueStreams ?? []).find((r) => r.id === ch.targetId);
+    } else if (ch.type === 'update_revenue_formula' && (ch.targetId || ch.targetName) && ch.newFormula) {
+      const rev = findByIdOrName(clone.revenueStreams ?? [], ch.targetId, ch.targetName);
       if (rev) {
         rev.formula = ch.newFormula;
         rev.origin = ch.status === 'pending' ? 'ai_proposed' : 'link';
         if (ch.sourceRef) rev.sourceRef = ch.sourceRef;
       }
-    } else if (ch.type === 'update_capex_schedule' && ch.targetId && Array.isArray(ch.newValue)) {
-      const item = clone.capex.find((c) => c.id === ch.targetId);
+    } else if (ch.type === 'update_capex_schedule' && (ch.targetId || ch.targetName) && Array.isArray(ch.newValue)) {
+      const item = findByIdOrName(clone.capex, ch.targetId, ch.targetName);
       if (item) {
         item.schedule = ch.newValue.slice(0, Q_COUNT);
         while (item.schedule.length < Q_COUNT) item.schedule.push(0);
@@ -211,8 +240,8 @@ export function applyProposedChangesToProject(
           sourceRef: ch.sourceRef ?? ch.newOpexItem.sourceRef,
         });
       }
-    } else if (ch.type === 'update_opex_formula' && ch.targetId && ch.newFormula) {
-      const op = clone.opex.find((o) => o.id === ch.targetId);
+    } else if (ch.type === 'update_opex_formula' && (ch.targetId || ch.targetName) && ch.newFormula) {
+      const op = findByIdOrName(clone.opex, ch.targetId, ch.targetName);
       if (op) {
         op.formula = ch.newFormula;
         op.origin = ch.status === 'pending' ? 'ai_proposed' : 'link';
@@ -371,6 +400,7 @@ export function computeFinancialModel(
   const capexCashOutInclVat = Array(Q_COUNT).fill(0);
   const capexInputVat = Array(Q_COUNT).fill(0);
   const depreciation = Array(Q_COUNT).fill(0);
+  const depreciationByItem: DepreciationBreakdownItem[] = [];
 
   for (const item of project.capex) {
     let sched = item.schedule.slice(0, Q_COUNT).map((v) => v * capexMult);
@@ -398,13 +428,26 @@ export function computeFinancialModel(
       }
     }
 
+    const itemDeprValues = Array(Q_COUNT).fill(0);
+    let startDeprQ: number = Q_COUNT;
+    let deprPerQuarter = 0;
     if (totalItemCapex > 0 && item.depreciationYears > 0 && lastSpendQ >= 0) {
-      const startDeprQ = Math.min(lastSpendQ + 1, Q_COUNT);
-      const deprPerQuarter = totalItemCapex / (item.depreciationYears * 4);
+      startDeprQ = Math.min(lastSpendQ + 1, Q_COUNT);
+      deprPerQuarter = totalItemCapex / (item.depreciationYears * 4);
       for (let q = startDeprQ; q < Q_COUNT; q++) {
         depreciation[q] += deprPerQuarter;
+        itemDeprValues[q] = deprPerQuarter;
       }
     }
+    depreciationByItem.push({
+      itemId: item.id,
+      name: item.name,
+      totalCapexExclVat: totalItemCapex,
+      depreciationYears: item.depreciationYears,
+      startDeprQ,
+      quarterlyDepr: deprPerQuarter,
+      values: itemDeprValues,
+    });
   }
 
   // OPEX evaluation via Safe Deterministic Formula Engine
@@ -535,13 +578,17 @@ export function computeFinancialModel(
     revenueByStream,
     revenueExclVat,
     revenueInclVat,
+    revenueOutputVat,
     capexByItem,
     capexTotalExclVat,
     capexCashOutInclVat,
+    capexInputVat,
     depreciation,
+    depreciationByItem,
     opexByItem,
     opexTotalExclVat,
     opexCashOutInclVat,
+    opexInputVat,
     ebitda,
     ebitdaMargin,
     ebit,

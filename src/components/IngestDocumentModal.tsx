@@ -25,6 +25,7 @@ import {
   DemoDocumentTemplate,
   downloadDemoDocumentFile,
 } from '../data/demoDocuments';
+import { ReadableFormula, VisualFormulaEditor } from './FormulaDisplay';
 
 interface IngestDocumentModalProps {
   isOpen: boolean;
@@ -38,14 +39,6 @@ interface IngestDocumentModalProps {
     applyImmediately?: boolean
   ) => void;
 }
-
-const DRIVER_TOKENS = [
-  { id: 'revenue', label: 'Выручка' },
-  { id: 'volume', label: 'Объем' },
-  { id: 'lines_count', label: 'Линии' },
-  { id: 'headcount', label: 'Штат' },
-  { id: 'inflationFactor', label: 'Инфляция' },
-];
 
 export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
   isOpen,
@@ -68,6 +61,7 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
   const [draftChanges, setDraftChanges] = useState<
     Array<{ change: ProposedChange; enabled: boolean }>
   >([]);
+  const [openFormulaEditorKey, setOpenFormulaEditorKey] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -216,7 +210,7 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
       newChange = {
         id,
         type: 'add_parameter',
-        title: `Новый параметр (${pId})`,
+        title: 'Новый технологический параметр',
         rationale: `Добавлен вручную из документа «${parsedDoc.name}»`,
         targetId: pId,
         newValue: 100,
@@ -290,21 +284,30 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
     setDraftChanges((prev) => [...prev, { change: newChange, enabled: true }]);
   };
 
-  // Dynamic driver tokens = built-ins + existing project parameters + newly extracted parameters in Step 2
-  const dynamicDriverTokens = (() => {
-    const map = new Map<string, string>();
-    map.set('volume', 'Объем (volume)');
-    map.set('revenue', 'Выручка (revenue)');
-    map.set('inflationFactor', 'Инфляция');
-    project.parameters.forEach((p) => map.set(p.id, p.id));
+  // Dynamic Russian parameter list = existing project parameters + newly extracted parameters in Step 2
+  const modalParameters = (() => {
+    const map = new Map<
+      string,
+      { id: string; name: string; unit: string; value: number | number[] }
+    >();
+    project.parameters.forEach((p) => {
+      map.set(p.id, { id: p.id, name: p.name, unit: p.unit, value: p.value });
+    });
     draftChanges.forEach((d) => {
       if (d.change.type === 'add_parameter' && d.change.newParameter) {
-        map.set(d.change.newParameter.id, d.change.newParameter.id);
+        const np = d.change.newParameter;
+        map.set(np.id, { id: np.id, name: np.name, unit: np.unit, value: np.value });
       }
     });
-    return Array.from(map.entries())
-      .slice(0, 12)
-      .map(([id, label]) => ({ id, label }));
+    return Array.from(map.values());
+  })();
+
+  const modalParamNames = (() => {
+    const m: Record<string, string> = {};
+    modalParameters.forEach((p) => {
+      m[p.id] = p.name;
+    });
+    return m;
   })();
 
   const handleCommit = (applyImmediately: boolean) => {
@@ -681,48 +684,63 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Revenue Stream DSL Editor */}
+                        {/* Revenue Stream Russian Formula Viewer & Builder */}
                         {isRevenue && (
-                          <div className="mt-3 pl-6 space-y-2">
-                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                              <div className="md:col-span-5">
-                                <label className="text-[11px] text-slate-500 block mb-1">
-                                  Формула физ. объема (volumeFormula, опц.)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={change.newRevenueItem!.volumeFormula ?? ''}
-                                  onChange={(e) =>
-                                    updateDraftChange(idx, (ch) => ({
-                                      ...ch,
-                                      newRevenueItem: {
-                                        ...ch.newRevenueItem!,
-                                        volumeFormula: e.target.value || undefined,
-                                      },
-                                    }))
-                                  }
-                                  placeholder="напр.: ore_mined_kt * (ramp_up / 100)"
-                                  className="w-full px-2.5 py-1.5 text-xs font-mono text-slate-800 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:bg-white focus:border-indigo-500"
-                                />
+                          <div className="mt-3 pl-6 space-y-2.5">
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                              <div className="md:col-span-5 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="text-[11px] text-slate-500">
+                                    Формула физического объема
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setOpenFormulaEditorKey((cur) =>
+                                        cur === `rev_vol_${idx}` ? null : `rev_vol_${idx}`
+                                      )
+                                    }
+                                    className="text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                                  >
+                                    {openFormulaEditorKey === `rev_vol_${idx}`
+                                      ? 'Свернуть'
+                                      : 'Изменить'}
+                                  </button>
+                                </div>
+                                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded min-h-[32px] flex items-center">
+                                  <ReadableFormula
+                                    formula={change.newRevenueItem!.volumeFormula ?? ''}
+                                    paramNames={modalParamNames}
+                                    allowRawToggle
+                                  />
+                                </div>
                               </div>
-                              <div className="md:col-span-5">
-                                <label className="text-[11px] text-slate-500 block mb-1">
-                                  Формула выручки без НДС (млн ₽, DSL)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={change.newRevenueItem!.formula}
-                                  onChange={(e) =>
-                                    updateDraftChange(idx, (ch) => ({
-                                      ...ch,
-                                      newRevenueItem: {
-                                        ...ch.newRevenueItem!,
-                                        formula: e.target.value,
-                                      },
-                                    }))
-                                  }
-                                  className="w-full px-2.5 py-1.5 text-xs font-mono text-indigo-900 bg-indigo-50/40 border border-indigo-200 rounded focus:outline-none focus:bg-white focus:border-indigo-500"
-                                />
+                              <div className="md:col-span-5 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="text-[11px] text-slate-500">
+                                    Формула выручки без НДС (млн ₽)
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setOpenFormulaEditorKey((cur) =>
+                                        cur === `rev_f_${idx}` ? null : `rev_f_${idx}`
+                                      )
+                                    }
+                                    className="text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                                  >
+                                    {openFormulaEditorKey === `rev_f_${idx}`
+                                      ? 'Свернуть'
+                                      : 'Изменить'}
+                                  </button>
+                                </div>
+                                <div className="px-2.5 py-1.5 bg-indigo-50/40 border border-indigo-200 rounded min-h-[32px] flex items-center">
+                                  <ReadableFormula
+                                    formula={change.newRevenueItem!.formula}
+                                    paramNames={modalParamNames}
+                                    allowRawToggle
+                                  />
+                                </div>
                               </div>
                               <div className="md:col-span-2">
                                 <label className="text-[11px] text-slate-500 block mb-1">
@@ -744,31 +762,84 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                                 />
                               </div>
                             </div>
+
+                            {openFormulaEditorKey === `rev_vol_${idx}` && (
+                              <VisualFormulaEditor
+                                value={change.newRevenueItem!.volumeFormula ?? ''}
+                                onChange={(next) =>
+                                  updateDraftChange(idx, (ch) => ({
+                                    ...ch,
+                                    newRevenueItem: {
+                                      ...ch.newRevenueItem!,
+                                      volumeFormula: next || undefined,
+                                    },
+                                  }))
+                                }
+                                parameters={modalParameters}
+                                compact
+                                saveLabel="Готово"
+                                onSave={() => setOpenFormulaEditorKey(null)}
+                              />
+                            )}
+
+                            {openFormulaEditorKey === `rev_f_${idx}` && (
+                              <VisualFormulaEditor
+                                value={change.newRevenueItem!.formula}
+                                onChange={(next) =>
+                                  updateDraftChange(idx, (ch) => ({
+                                    ...ch,
+                                    newRevenueItem: {
+                                      ...ch.newRevenueItem!,
+                                      formula: next,
+                                    },
+                                  }))
+                                }
+                                parameters={modalParameters}
+                                compact
+                                saveLabel="Готово"
+                                onSave={() => setOpenFormulaEditorKey(null)}
+                              />
+                            )}
                           </div>
                         )}
 
-                        {/* Driver / Schedule Editors */}
+                        {/* OPEX Driver Russian Formula Viewer & Visual Builder */}
                         {isOpex && (
-                          <div className="mt-3 pl-6 space-y-2">
-                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                              <div className="md:col-span-7">
-                                <label className="text-[11px] text-slate-500 block mb-1">
-                                  Формула драйвера (DSL)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={change.newOpexItem!.formula}
-                                  onChange={(e) =>
-                                    updateDraftChange(idx, (ch) => ({
-                                      ...ch,
-                                      newOpexItem: {
-                                        ...ch.newOpexItem!,
-                                        formula: e.target.value,
-                                      },
-                                    }))
+                          <div className="mt-3 pl-6 space-y-2.5">
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                              <div className="md:col-span-7 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="text-[11px] text-slate-500">
+                                    Формула расчёта (млн ₽ без НДС)
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setOpenFormulaEditorKey((cur) =>
+                                        cur === `opex_${idx}` ? null : `opex_${idx}`
+                                      )
+                                    }
+                                    className="text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                                  >
+                                    {openFormulaEditorKey === `opex_${idx}`
+                                      ? 'Свернуть конструктор'
+                                      : 'Конструктор формулы'}
+                                  </button>
+                                </div>
+                                <div
+                                  onClick={() =>
+                                    setOpenFormulaEditorKey((cur) =>
+                                      cur === `opex_${idx}` ? null : `opex_${idx}`
+                                    )
                                   }
-                                  className="w-full px-2.5 py-1.5 text-xs font-mono text-emerald-900 bg-emerald-50/40 border border-emerald-200 rounded focus:outline-none focus:bg-white focus:border-emerald-500"
-                                />
+                                  className="px-2.5 py-1.5 bg-emerald-50/40 border border-emerald-200 rounded min-h-[32px] flex items-center cursor-pointer hover:bg-emerald-50/70"
+                                >
+                                  <ReadableFormula
+                                    formula={change.newOpexItem!.formula}
+                                    paramNames={modalParamNames}
+                                    allowRawToggle
+                                  />
+                                </div>
                               </div>
 
                               <div className="md:col-span-3">
@@ -818,28 +889,24 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                               </div>
                             </div>
 
-                            {/* Clickable dynamic parameter tokens to insert into formula */}
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="text-slate-400">Вставить переменную:</span>
-                              {dynamicDriverTokens.map((tok) => (
-                                <button
-                                  key={tok.id}
-                                  type="button"
-                                  onClick={() =>
-                                    updateDraftChange(idx, (ch) => ({
-                                      ...ch,
-                                      newOpexItem: {
-                                        ...ch.newOpexItem!,
-                                        formula: `${ch.newOpexItem!.formula} * ${tok.id}`,
-                                      },
-                                    }))
-                                  }
-                                  className="px-1.5 py-0.5 text-[11px] font-mono text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 rounded cursor-pointer"
-                                >
-                                  +{tok.label}
-                                </button>
-                              ))}
-                            </div>
+                            {openFormulaEditorKey === `opex_${idx}` && (
+                              <VisualFormulaEditor
+                                value={change.newOpexItem!.formula}
+                                onChange={(next) =>
+                                  updateDraftChange(idx, (ch) => ({
+                                    ...ch,
+                                    newOpexItem: {
+                                      ...ch.newOpexItem!,
+                                      formula: next,
+                                    },
+                                  }))
+                                }
+                                parameters={modalParameters}
+                                compact
+                                saveLabel="Готово"
+                                onSave={() => setOpenFormulaEditorKey(null)}
+                              />
+                            )}
                           </div>
                         )}
 

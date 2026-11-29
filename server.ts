@@ -6,8 +6,22 @@ import { Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { GEMINI_MODEL, extractGeminiErrorMessage, getGeminiClient } from './server/geminiClient';
 import { buildLiveExcelBuffer } from './server/excelExport';
+import {
+  addManualOntologyEntity,
+  addManualOntologyRelation,
+  analyzeExcelProjectDraft,
+  commitExcelProjectDraft,
+  deleteKnowledgeDocument,
+  deleteOntologyRelation,
+  getPublicKnowledgeView,
+  ingestKnowledgeDocument,
+  refineExcelProjectDraft,
+  retrieveHybridKnowledge,
+} from './server/knowledgeEngine';
+import { DEMO_KNOWLEDGE_TEMPLATES } from './server/knowledgeSeed';
 import { computeFinancialModel } from './src/engine/calcEngine';
 import type { FinancialProject } from './src/types/model';
+import type { KnowledgeDocCategory } from './src/types/knowledge';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +33,44 @@ app.use(express.json({ limit: '15mb' }));
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
+
+/**
+ * Strips accidental raw Latin variable tokens (inflationFactor, revenue, volume, rampUp, snake_case IDs)
+ * from human-facing Russian prose (reply, title, rationale, parameter names) while leaving
+ * formula/targetId fields untouched for the deterministic calculation engine.
+ */
+function sanitizeParamName(raw: string): string {
+  return raw
+    .replace(/\s*\([a-z][a-z0-9_]{1,}\)\s*$/i, '')
+    .replace(/\s*—\s*[\d.,]+\s*[%₽а-яА-Я./\s]*$/u, '')
+    .trim();
+}
+
+function sanitizeRussianProse(text: string, extraParamNames?: Record<string, string>): string {
+  if (!text) return text;
+  let out = text
+    // Collapse redundant Russian + Latin pairs like "коэффициент inflationFactor" or "выручки revenue"
+    .replace(/(коэффициент[а-я]*|индекс[а-я]*)\s+[`«"]?inflationFactor[`»"]?/gi, '$1 инфляции')
+    .replace(/(выручк[а-я]*)\s+[`«"]?revenue[`»"]?/gi, '$1')
+    .replace(/(об[ъь][её]м[а-я]*)\s+[`«"]?volume[`»"]?/gi, '$1')
+    .replace(/(загрузк[а-я]*)\s+[`«"]?rampUp[`»"]?/gi, '$1')
+    // Replace remaining standalone technical tokens
+    .replace(/[`«"]?\binflationFactor\b[`»"]?/g, 'индекс инфляции')
+    .replace(/[`«"]?\brampUp\b[`»"]?/g, 'загрузка мощностей')
+    .replace(/[`«"]?\brevenue\b[`»"]?/g, 'выручка')
+    .replace(/[`«"]?\bvolume\b[`»"]?/g, 'объём выпуска')
+    // Remove trailing technical IDs in parentheses like "(logistics_pct)"
+    .replace(/\s*\([a-z][a-z0-9_]{2,}\)/g, '');
+
+  if (extraParamNames) {
+    for (const [id, ruName] of Object.entries(extraParamNames)) {
+      if (!/^[a-z][a-z0-9_]{2,}$/i.test(id) || !ruName) continue;
+      const re = new RegExp(`[\`«"]?\\b${id}\\b[\`»"]?`, 'g');
+      out = out.replace(re, `«${ruName}»`);
+    }
+  }
+  return out;
+}
 
 /**
  * 1. Multi-Agent Chat Orchestrator (Model Builder, Scenario Copilot, Financial Analyst)
@@ -40,6 +92,9 @@ app.post('/api/agent/chat', async (req, res) => {
 
     const computed = computeFinancialModel(project, activeScenarioId);
     const ai = getGeminiClient();
+
+    // Retrieve relevant Corporate Ontology, Vector RAG chunks, and Past Excel Projects
+    const knowledge = await retrieveHybridKnowledge(message, project, 5);
 
     const modelSnapshot = {
       projectName: project.name,
@@ -91,16 +146,17 @@ app.post('/api/agent/chat', async (req, res) => {
     const systemInstruction = `Ты — система специализированных LLM-агентов финансово-экономического моделирования промышленных и инфраструктурных проектов (металлургия, горнодобыча, строительство, ввод нового оборудования):
 - builder (Агент-методолог): создает произвольные технологические параметры проекта (Слой 1), формульные потоки выручки, формулы драйверов OPEX, добавляет статьи CAPEX/OPEX.
 - scenario (Агент-аналитик сценариев): моделирует стресс-тесты (задержка ввода оборудования, рост CAPEX, изменение цен металла/руды, создание новых сценариев).
-- analyst (Финансовый аналитик): отвечает на вопросы по модели, готовит краткую пояснительную записку для инвесткомитета.
+- analyst (Финансовый аналитик): отвечает на вопросы по модели, сравнивает с прошлыми Excel-проектами и готовит краткую пояснительную записку для инвесткомитета.
 
 ВАЖНО:
 1. Ты НЕ считаешь итоговые таблицы вручную — ты предлагаешь структурированные правки (proposedChanges), которые детерминированное ядро пересчитает мгновенно и покажет финансисту в режиме Diff для подтверждения.
-2. Доступные переменные в DSL-формулах выручки и OPEX (движок поддерживает ЛЮБЫЕ кастомные ID параметров из слоя 1):
+2. ОБЯЗАТЕЛЬНО опирайся на переданный ниже блок корпоративных знаний (Онтология взаимосвязей, фрагменты методичек/писем из RAG, бенчмарки и формулы прошлых Excel-проектов). Если применяешь правило из регламента, письма или бенчмарк прошлого проекта — кратко сошлись на источник в ответе.
+3. Доступные переменные в DSL-формулах выручки и OPEX (движок поддерживает ЛЮБЫЕ кастомные ID параметров из слоя 1):
    - Встроенные: volume (суммарный физ. объем из volumeFormula потоков выручки), revenue (выручка без НДС, млн ₽), rampUp (загрузка, %), inflationFactor (индекс инфляции), q (индекс квартала 0..7).
    - Текущие параметры проекта (ID): ${project.parameters.map((p) => p.id).join(', ')}.
    - Функции: max(a, b), min(a, b), if(cond, a, b), round(x, n), abs(x), pow(a, b).
-3. Типы proposedChanges:
-   - add_parameter: создать новый специфический параметр проекта (newParamId в snake_case латиницей, newParamName, newParamUnit, newParamGroup: "production"|"staff"|"macro", newScalarValue или newQuarterlyValues [8 чисел]).
+4. Типы proposedChanges (для update_* ВСЕГДА передавай точный targetId из JSON модели!):
+   - add_parameter: создать новый специфический параметр проекта (newParamId в snake_case латиницей, newParamName — КОРОТКОЕ понятное русское название из 2–5 слов без скобок, без значений и без латинских кодов, например «Доля логистики от выручки» или «Минимальный платёж логистики», newParamUnit, newParamGroup: "production"|"staff"|"macro", newScalarValue или newQuarterlyValues [8 чисел]).
    - update_parameter: изменить существующий параметр (targetId из parameters, newScalarValue или newQuarterlyValues [8 чисел]).
    - add_revenue: добавить формульный поток выручки (newRevenueName, newRevenueUnit, newVolumeFormula опционально, newFormula для выручки в млн ₽ без НДС, vatRate).
    - update_revenue_formula: обновить формулу существующего потока выручки (targetId из revenueStreams, newFormula).
@@ -111,7 +167,7 @@ app.post('/api/agent/chat', async (req, res) => {
    - shift_capex_quarters: сдвинуть график CAPEX и выхода на мощность на N кварталов (shiftQuarters, например 1 или 2).
    - scale_capex_percent: изменить CAPEX на +/- процентов (scalePercent, например 15 для +15%, опционально targetId если для одной статьи).
    - create_scenario: создать новый именованный сценарий (scenarioName, scenarioDescription, capexMultiplier, capexDelayQuarters, revenueMultiplier).
-4. Отвечай строго на русском языке, лаконично, профессиональным финансовым языком, без воды.`;
+5. СТРОГОЕ ПРАВИЛО ЯЗЫКА: Отвечай на чистом русском деловом языке, лаконично, без воды. В полях reply, title, rationale и newParamName КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать латинские имена переменных (НЕ пиши inflationFactor, revenue, volume, rampUp, logistics_pct и т.п. — пиши по-русски: «индекс инфляции», «выручка», «объём выпуска», «доля логистики»). Латинские идентификаторы разрешены ИСКЛЮЧИТЕЛЬНО в технических полях targetId, newParamId, newFormula и newVolumeFormula.`;
 
     const recentHistory = (history ?? [])
       .slice(-6)
@@ -121,6 +177,7 @@ app.post('/api/agent/chat', async (req, res) => {
     const prompt = `ТЕКУЩАЯ МОДЕЛЬ (JSON):
 ${JSON.stringify(modelSnapshot)}
 
+${knowledge.promptContext ? `КОРПОРАТИВНЫЙ СЛОЙ ЗНАНИЙ (ОНТОЛОГИЯ + RAG + ПРОШЛЫЕ EXCEL-ПРОЕКТЫ):\n${knowledge.promptContext}\n` : ''}
 ИСТОРИЯ ДИАЛОГА:
 ${recentHistory || 'Нет'}
 
@@ -196,6 +253,17 @@ ${message}`;
     const parsed = JSON.parse((response.text ?? '{}').trim());
     const rawProposals = Array.isArray(parsed.proposedChanges) ? parsed.proposedChanges : [];
 
+    // Build lookup of known & newly proposed parameter names for Russian prose sanitization
+    const paramNamesLookup: Record<string, string> = {};
+    project.parameters.forEach((p) => {
+      paramNamesLookup[p.id] = p.name;
+    });
+    rawProposals.forEach((p: Record<string, unknown>) => {
+      if (p.type === 'add_parameter' && p.newParamId && p.newParamName) {
+        paramNamesLookup[String(p.newParamId)] = sanitizeParamName(String(p.newParamName));
+      }
+    });
+
     // Normalize proposals into frontend ProposedChange shape
     const normalizedProposals = rawProposals.map((p: Record<string, unknown>, idx: number) => {
       const id = `diff_${Date.now()}_${idx}`;
@@ -203,8 +271,8 @@ ${message}`;
       const base = {
         id,
         type,
-        title: String(p.title ?? 'Изменение модели'),
-        rationale: String(p.rationale ?? ''),
+        title: sanitizeRussianProse(String(p.title ?? 'Изменение модели'), paramNamesLookup),
+        rationale: sanitizeRussianProse(String(p.rationale ?? ''), paramNamesLookup),
         targetId: p.targetId ? String(p.targetId) : undefined,
         status: 'pending' as const,
       };
@@ -227,13 +295,16 @@ ${message}`;
         const grp = ['production', 'staff', 'macro'].includes(String(p.newParamGroup))
           ? String(p.newParamGroup)
           : 'production';
+        const cleanName = sanitizeParamName(
+          sanitizeRussianProse(String(p.newParamName ?? p.title ?? rawId), paramNamesLookup)
+        );
         return {
           ...base,
           targetId: rawId,
           newValue: val,
           newParameter: {
             id: rawId,
-            name: String(p.newParamName ?? p.title ?? rawId),
+            name: cleanName,
             group: grp,
             unit: String(p.newParamUnit ?? 'ед.'),
             value: val,
@@ -348,8 +419,9 @@ ${message}`;
       agentRole: ['builder', 'scenario', 'analyst'].includes(parsed.agentRole)
         ? parsed.agentRole
         : 'analyst',
-      reply: parsed.reply ?? 'Анализ выполнен.',
+      reply: sanitizeRussianProse(parsed.reply ?? 'Анализ выполнен.', paramNamesLookup),
       proposedChanges: normalizedProposals,
+      knowledgeCitations: knowledge.citations,
     });
   } catch (err) {
     const { status, message } = extractGeminiErrorMessage(err);
@@ -378,20 +450,34 @@ app.post('/api/agent/ingest', async (req, res) => {
     }
 
     const ai = getGeminiClient();
+    const knowledge = await retrieveHybridKnowledge(
+      `${fileName} ${(textContent ?? '').slice(0, 600)}`,
+      project,
+      4
+    );
 
     const systemInstruction = `Ты — Агент-парсер финансовых документов и методолог для промышленных, металлургических, горнодобывающих и строительных проектов (Data Ingestion Agent).
-Твоя задача: извлечь из ТЭО, сметы или КП ПОЛНУЮ динамическую структуру модели:
-1. newParameters: СОЗДАЙ любые уникальные для данного проекта технологические параметры (Слой 1), которых ещё нет в проекте (например: heats_per_quarter, heat_weight_t, yield_pct, billet_price_kt, scrap_price_kt, scrap_ratio, elec_kwh_per_t, ore_mined_kt, fe_grade_pct, recovery_pct, stripping_ratio, ndpi_pct, jbi_lines, line_m3_quarter, ramp_up, headcount, avg_salary и т.д.). ID строго латиницей в snake_case! Для квартальных графиков (например ramp_up по 8 кварталам) передавай quarterlyValues (массив из 8 чисел), иначе scalarValue.
+ВАЖНО: Входящие документы — это реальные деловые ТЭО, сметы и КП на обычном русском языке БЕЗ готовых программных формул и латинских кодов. Твоя задача — самостоятельно извлечь из текста и таблиц ПОЛНУЮ динамическую структуру модели, соблюдая корпоративную методологию и онтологию взаимосвязей (переданы ниже):
+1. newParameters: СОЗДАЙ любые уникальные для данного проекта технологические параметры (Слой 1), которых ещё нет в проекте (например: плавки в квартал, вес плавки, выход годного, добыча руды, содержание Fe, извлечение, коэффициент вскрыши, тарифы, штат, средняя ЗП, график освоения ramp_up и т.д.).
+   - Поле id — короткий технический код латиницей в snake_case (для движка).
+   - Поле name — ПОНЯТНОЕ РУССКОЕ НАЗВАНИЕ для финансиста (например «Добыча руды в квартал», «БВР и ГСМ карьерной техники»), без латинских кодов в скобках!
+   - Для квартальных графиков (например график освоения мощности ramp_up по 8 кварталам) передавай quarterlyValues (массив из 8 чисел), иначе scalarValue.
 2. parameterUpdates: обнови значения уже существующих параметров проекта (например discount_rate, inflation_rate).
-3. revenueStreams: если документ описывает выручку/выпуск продукции, создай 1 или несколько формульных потоков выручки (DSL):
-   - volumeFormula: формула физического выпуска за квартал (может ссылаться на любые созданные newParameters и существующие параметры).
-   - formula: формула квартальной выручки в млн ₽ БЕЗ НДС (может ссылаться на volume, любые параметры проекта и inflationFactor).
-   - ВАЖНО: проверяй размерность! Если volume в тыс. т, а цена в тыс. ₽/т, то volume * price_kt = млн ₽ (делить на 1000 НЕ нужно). Если volume в тыс. ед., а цена в ₽/ед., то volume * price / 1000 = млн ₽.
-4. capexItems: все капитальные затраты (оборудование, печи, самосвалы, СМР, инфраструктура) переводи в млн ₽ БЕЗ НДС (если указано с НДС 20%, раздели на 1.2). Распределяй по 8 кварталам [Q1 2026..Q4 2027].
-5. opexItems: формульные драйверы OPEX в млн ₽ БЕЗ НДС, использующие имена созданных параметров, volume, revenue, rampUp, inflationFactor, q и функции max/min/if.
-6. Для каждой извлеченной позиции укажи точную цитату sourceQuote и page (по умолчанию 1). Также верни extractedLines (до 24 ключевых строк исходника) для подсветки в Инспекторе.
+3. revenueStreams: если документ описывает выручку/выпуск продукции, сам составь 1 или несколько формульных потоков выручки:
+   - volumeFormula: формула физического выпуска за квартал в тыс. т / тыс. м³ / тыс. ед. (ссылайся на созданные newParameters и существующие параметры; для графика освоения используй ramp_up / 100).
+   - formula: формула квартальной выручки в млн ₽ БЕЗ НДС (ссылайся на volume, любые параметры проекта и inflationFactor).
+   - КРИТИЧЕСКИ ВАЖНО — ПРОВЕРКА РАЗМЕРНОСТИ:
+     * (тыс. т или тыс. м³) × (тыс. ₽/т или тыс. ₽/м³) = сразу млн ₽ (делить на 1000 НЕ нужно!).
+     * (тыс. т или тыс. м³) × (₽/т или ₽/м³) ÷ 1000 = млн ₽.
+     * (плавки × тонны/плавка ÷ 1000) = тыс. т.
+     * (чел. × тыс. ₽/мес × 3 мес × (1 + payroll_tax_rate / 100) ÷ 1000) = млн ₽/кв.
+4. capexItems: все капитальные затраты (оборудование, печи, самосвалы, СМР, инфраструктура) переводи в млн ₽ БЕЗ НДС (если указано только с НДС 20%, раздели на 1.2). Распределяй по 8 кварталам [Q1 2026..Q4 2027]. Используй сроки амортизации из документа или корпоративного регламента.
+5. opexItems: самостоятельно построй формульные драйверы OPEX в млн ₽ БЕЗ НДС на основе норм расхода из текста, используя id созданных параметров, volume, revenue, rampUp, inflationFactor, q и функции max/min/if. Соблюдай запрет двойной индексации (не умножай на inflationFactor статьи, выраженные как % от revenue, и не дублируй inflationFactor).
+6. Для каждой извлеченной позиции укажи точную цитату sourceQuote и page (по умолчанию 1). В summary пиши на чистом русском деловом языке без латинских имен переменных. Также верни extractedLines (до 24 ключевых строк исходника) для подсветки в Инспекторе.
 
-Уже существующие параметры проекта: ${project.parameters.map((p) => `${p.id} (${p.name}, ${p.unit})`).join(', ')}.`;
+Уже существующие параметры проекта: ${project.parameters.map((p) => `${p.id} (${p.name}, ${p.unit})`).join(', ')}.
+
+${knowledge.promptContext ? `КОРПОРАТИВНЫЙ СЛОЙ ЗНАНИЙ (ОНТОЛОГИЯ + RAG + ПРОШЛЫЕ ПРОЕКТЫ):\n${knowledge.promptContext}` : ''}`;
 
     const parts: Array<
       { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -799,6 +885,11 @@ app.post('/api/agent/audit', async (req, res) => {
 
     const computed = computeFinancialModel(project, activeScenarioId);
     const ai = getGeminiClient();
+    const knowledge = await retrieveHybridKnowledge(
+      `Аудит ФЭМ ${project.name} ${project.industry} налог индексация ТОиР страхование CAPEX OPEX`,
+      project,
+      5
+    );
 
     const summary = {
       name: project.name,
@@ -827,11 +918,15 @@ app.post('/api/agent/audit', async (req, res) => {
 
     const response = await ai.models.generateContent({
       model: GEMINI_MODEL,
-      contents: `Проведи финансовый аудит модели и верни 3–5 конкретных замечаний:\n${JSON.stringify(summary)}`,
+      contents: `Проведи финансовый аудит модели с опорой на корпоративную базу знаний (Онтология, методички, письма, прошлые Excel-проекты) и верни 3–5 конкретных замечаний:\n\nМОДЕЛЬ:\n${JSON.stringify(summary)}\n\n${knowledge.promptContext ? `КОРПОРАТИВНЫЕ ЗНАНИЯ:\n${knowledge.promptContext}` : ''}`,
       config: {
         systemInstruction: `Ты — Агент-аудитор (опытный финансовый директор).
-Ищи логические пробелы в модели: забытые статьи OPEX, несоответствие CAPEX и операционной деятельности, риски маржинальности, заниженные резервы или кассовые разрывы.
-Для каждого замечания предложи готовый запрос (suggestedPrompt) для Агента-методолога, чтобы исправить проблему в один клик. Пиши кратко и предметно на русском языке.`,
+Ищи логические и методологические пробелы в модели, сверяясь с корпоративной онтологией, регламентами ФЭМ, письмами и бенчмарками прошлых Excel-проектов:
+- двойная индексация затрат на инфляцию;
+- забытые обязательные статьи OPEX (ТОиР, страхование, газоочистка, логистика);
+- несоответствие налоговых ставок/WACC действующим письмам и регламентам;
+- отклонения от удельных норм и бенчмарков прошлых проектов.
+Для каждого замечания укажи knowledgeSource (название документа/правила онтологии или прошлого проекта, если опирался на него) и готовый запрос (suggestedPrompt) для Агента-методолога, чтобы исправить проблему в один клик. Пиши кратко и предметно на чистом русском языке без латинских имен переменных (не пиши inflationFactor, revenue и т.п. в тексте).`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -850,6 +945,7 @@ app.post('/api/agent/audit', async (req, res) => {
                   },
                   targetId: { type: Type.STRING },
                   suggestedPrompt: { type: Type.STRING },
+                  knowledgeSource: { type: Type.STRING },
                 },
                 required: ['severity', 'title', 'detail'],
               },
@@ -860,6 +956,11 @@ app.post('/api/agent/audit', async (req, res) => {
       },
     });
 
+    const auditParamLookup: Record<string, string> = {};
+    project.parameters.forEach((p) => {
+      auditParamLookup[p.id] = p.name;
+    });
+
     const parsed = JSON.parse((response.text ?? '{}').trim());
     const findings = (parsed.findings ?? []).map((f: Record<string, unknown>, idx: number) => ({
       id: `ai_audit_${Date.now()}_${idx}`,
@@ -867,16 +968,19 @@ app.post('/api/agent/audit', async (req, res) => {
         ? String(f.severity)
         : 'warning',
       source: 'ai',
-      title: String(f.title ?? 'Замечание аудита'),
-      detail: String(f.detail ?? ''),
+      title: sanitizeRussianProse(String(f.title ?? 'Замечание аудита'), auditParamLookup),
+      detail: sanitizeRussianProse(String(f.detail ?? ''), auditParamLookup),
       targetSection: ['parameters', 'capex', 'opex', 'cashflow'].includes(String(f.targetSection))
         ? String(f.targetSection)
         : undefined,
       targetId: f.targetId ? String(f.targetId) : undefined,
-      suggestedPrompt: f.suggestedPrompt ? String(f.suggestedPrompt) : undefined,
+      suggestedPrompt: f.suggestedPrompt
+        ? sanitizeRussianProse(String(f.suggestedPrompt), auditParamLookup)
+        : undefined,
+      knowledgeSource: f.knowledgeSource ? String(f.knowledgeSource) : undefined,
     }));
 
-    res.json({ findings });
+    res.json({ findings, knowledgeCitations: knowledge.citations });
   } catch (err) {
     const { status, message } = extractGeminiErrorMessage(err);
     res.status(status).json({ error: message });
@@ -913,6 +1017,191 @@ app.post('/api/export/xlsx', async (req, res) => {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Ошибка формирования Excel-файла',
     });
+  }
+});
+
+/**
+ * 5. Hybrid Knowledge Layer API (Ontology + Vector RAG + Past Excel Projects Memory)
+ */
+app.get('/api/knowledge', (_req, res) => {
+  try {
+    res.json({
+      store: getPublicKnowledgeView(),
+      demoTemplates: DEMO_KNOWLEDGE_TEMPLATES,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Ошибка загрузки базы знаний',
+    });
+  }
+});
+
+app.post('/api/knowledge/ingest', async (req, res) => {
+  try {
+    const { fileName, category, industry, mimeType, base64Data, textContent } = req.body as {
+      fileName: string;
+      category?: KnowledgeDocCategory;
+      industry?: string;
+      mimeType?: string;
+      base64Data?: string;
+      textContent?: string;
+    };
+
+    if (!fileName || (!base64Data && !textContent)) {
+      res.status(400).json({ error: 'Передайте файл (.xlsx, .pdf, .txt, .csv) или текст документа.' });
+      return;
+    }
+
+    const validCats: KnowledgeDocCategory[] = [
+      'methodology',
+      'letter',
+      'past_excel_project',
+      'benchmark',
+    ];
+    const safeCategory: KnowledgeDocCategory =
+      category && validCats.includes(category) ? category : 'methodology';
+
+    const result = await ingestKnowledgeDocument({
+      fileName,
+      category: safeCategory,
+      industry,
+      mimeType,
+      base64Data,
+      textContent,
+    });
+
+    res.json({
+      ...result,
+      store: getPublicKnowledgeView(),
+    });
+  } catch (err) {
+    const { status, message } = extractGeminiErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/knowledge/query', async (req, res) => {
+  try {
+    const { query, project } = req.body as {
+      query: string;
+      project?: FinancialProject;
+    };
+    if (!query || !query.trim()) {
+      res.status(400).json({ error: 'Введите поисковый запрос.' });
+      return;
+    }
+    const retrieved = await retrieveHybridKnowledge(query.trim(), project, 6);
+    res.json(retrieved.searchResult);
+  } catch (err) {
+    const { status, message } = extractGeminiErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/knowledge/ontology/entity', (req, res) => {
+  try {
+    const { name, kind, industry, unit, typicalRange, dslFormulaTemplate, description } = req.body;
+    if (!name || !description) {
+      res.status(400).json({ error: 'Укажите название и описание сущности онтологии.' });
+      return;
+    }
+    const entity = addManualOntologyEntity({
+      name: String(name),
+      kind: kind || 'driver',
+      industry: String(industry || 'Общекорпоративная методология'),
+      unit: unit ? String(unit) : undefined,
+      typicalRange: typicalRange ? String(typicalRange) : undefined,
+      dslFormulaTemplate: dslFormulaTemplate ? String(dslFormulaTemplate) : undefined,
+      description: String(description),
+    });
+    res.json({ entity, store: getPublicKnowledgeView() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка добавления сущности' });
+  }
+});
+
+app.post('/api/knowledge/ontology/relation', (req, res) => {
+  try {
+    const { sourceId, targetId, relationType, label, formulaHint } = req.body;
+    if (!sourceId || !targetId || !label) {
+      res.status(400).json({ error: 'Выберите исходный узел, целевой узел и описание связи.' });
+      return;
+    }
+    const relation = addManualOntologyRelation({
+      sourceId: String(sourceId),
+      targetId: String(targetId),
+      relationType: relationType || 'drives',
+      label: String(label),
+      formulaHint: formulaHint ? String(formulaHint) : undefined,
+    });
+    res.json({ relation, store: getPublicKnowledgeView() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка добавления связи' });
+  }
+});
+
+app.delete('/api/knowledge/document/:id', (req, res) => {
+  deleteKnowledgeDocument(req.params.id);
+  res.json({ ok: true, store: getPublicKnowledgeView() });
+});
+
+app.delete('/api/knowledge/ontology/relation/:id', (req, res) => {
+  deleteOntologyRelation(req.params.id);
+  res.json({ ok: true, store: getPublicKnowledgeView() });
+});
+
+/**
+ * 6. Collaborative Excel Dissection Wizard API (Upload -> Discuss & Refine with Agent -> Commit)
+ */
+app.post('/api/knowledge/excel/analyze', async (req, res) => {
+  try {
+    const { fileName, base64Data, textContent } = req.body as {
+      fileName: string;
+      base64Data?: string;
+      textContent?: string;
+    };
+    if (!fileName || (!base64Data && !textContent)) {
+      res.status(400).json({ error: 'Передайте Excel-файл (.xlsx / .csv) или текст таблицы.' });
+      return;
+    }
+    const result = await analyzeExcelProjectDraft({ fileName, base64Data, textContent });
+    res.json(result);
+  } catch (err) {
+    const { status, message } = extractGeminiErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/knowledge/excel/refine', async (req, res) => {
+  try {
+    const { draft, userMessage, history } = req.body;
+    if (!draft || !userMessage) {
+      res.status(400).json({ error: 'Требуется текущий черновик разбора и комментарий.' });
+      return;
+    }
+    const result = await refineExcelProjectDraft({ draft, userMessage, history });
+    res.json(result);
+  } catch (err) {
+    const { status, message } = extractGeminiErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/knowledge/excel/commit', async (req, res) => {
+  try {
+    const { draft } = req.body;
+    if (!draft) {
+      res.status(400).json({ error: 'Отсутствует черновик для сохранения в базу знаний.' });
+      return;
+    }
+    const result = await commitExcelProjectDraft(draft);
+    res.json({
+      ...result,
+      store: getPublicKnowledgeView(),
+    });
+  } catch (err) {
+    const { status, message } = extractGeminiErrorMessage(err);
+    res.status(status).json({ error: message });
   }
 });
 

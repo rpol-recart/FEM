@@ -31,7 +31,11 @@ import {
   formatDeltaRu,
   formatNumberRu,
 } from '../engine/calcEngine';
-import { formulaToReadableChips } from '../engine/safeFormula';
+import {
+  ReadableFormula,
+  VisualFormulaEditor,
+  buildParamMetaMap,
+} from './FormulaDisplay';
 
 interface DashboardScenariosViewProps {
   project: FinancialProject;
@@ -1168,15 +1172,8 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
 
                   {newDriverKind === 'opex' || newDriverKind === 'revenue' ? (
                     <div className="space-y-1.5">
-                      <input
-                        type="text"
-                        value={newDriverFormula}
-                        onChange={(e) => setNewDriverFormula(e.target.value)}
-                        placeholder="DSL формула, напр.: volume * billet_price_kt * inflationFactor"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
-                      />
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-slate-500">Шаблоны:</span>
+                        <span className="text-[11px] text-slate-500">Быстрые шаблоны:</span>
                         {FORMULA_PRESETS.map((pr) => (
                           <button
                             key={pr.label}
@@ -1188,6 +1185,13 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                           </button>
                         ))}
                       </div>
+                      <VisualFormulaEditor
+                        compact
+                        value={newDriverFormula}
+                        onChange={setNewDriverFormula}
+                        parameters={project.parameters}
+                        placeholder="Соберите формулу драйвера из параметров проекта..."
+                      />
                     </div>
                   ) : (
                     <div className="flex items-center gap-2 text-xs">
@@ -1229,7 +1233,7 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                         0
                       );
                       const isLinkedToActiveDoc = rs.sourceRef?.docId === activeDoc?.id;
-                      const chips = formulaToReadableChips(rs.formula, paramNamesMap);
+                      const paramMeta = buildParamMetaMap(project, computed);
 
                       return (
                         <div key={rs.id} className="p-3 hover:bg-slate-50/70 space-y-2">
@@ -1288,51 +1292,25 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                           </div>
 
                           {isEditing && onUpdateRevenueFormula ? (
-                            <div className="space-y-1.5">
-                              <input
-                                type="text"
-                                value={revFormulaDraft}
-                                onChange={(e) => setRevFormulaDraft(e.target.value)}
-                                className="w-full px-2.5 py-1.5 text-xs font-mono text-indigo-900 bg-white border border-indigo-400 rounded focus:outline-none"
-                              />
-                              <div className="flex items-center justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingRevId(null)}
-                                  className="px-2 py-1 text-[11px] text-slate-600 hover:text-slate-900 cursor-pointer"
-                                >
-                                  Отмена
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onUpdateRevenueFormula(rs.id, revFormulaDraft);
-                                    setEditingRevId(null);
-                                  }}
-                                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-700 hover:bg-indigo-800 rounded cursor-pointer"
-                                >
-                                  Применить
-                                </button>
-                              </div>
-                            </div>
+                            <VisualFormulaEditor
+                              compact
+                              value={revFormulaDraft}
+                              onChange={setRevFormulaDraft}
+                              parameters={project.parameters}
+                              onCancel={() => setEditingRevId(null)}
+                              onSave={() => {
+                                onUpdateRevenueFormula(rs.id, revFormulaDraft);
+                                setEditingRevId(null);
+                              }}
+                              saveLabel="Применить"
+                            />
                           ) : (
-                            <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                              <span className="text-slate-400 font-mono mr-0.5">=</span>
-                              {chips.map((c, idx) => (
-                                <span
-                                  key={idx}
-                                  className={
-                                    c.kind === 'var'
-                                      ? 'px-1.5 py-0.5 bg-indigo-50 text-indigo-800 rounded font-medium'
-                                      : c.kind === 'fn'
-                                        ? 'text-slate-700 font-semibold font-mono'
-                                        : 'text-slate-600 font-mono'
-                                  }
-                                >
-                                  {c.label}
-                                </span>
-                              ))}
-                            </div>
+                            <ReadableFormula
+                              formula={rs.formula}
+                              paramNames={paramNamesMap}
+                              paramMeta={paramMeta}
+                              allowRawToggle
+                            />
                           )}
                         </div>
                       );
@@ -1348,7 +1326,7 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                     const isEditing = editingOpexId === item.id;
                     const tot = (computed.opexByItem[item.id] ?? []).reduce((a, b) => a + b, 0);
                     const isLinkedToActiveDoc = item.sourceRef?.docId === activeDoc?.id;
-                    const chips = formulaToReadableChips(item.formula, paramNamesMap);
+                    const paramMeta = buildParamMetaMap(project, computed);
 
                     return (
                       <div key={item.id} className="p-3 hover:bg-slate-50/70 space-y-2">
@@ -1396,39 +1374,6 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
 
                         {isEditing ? (
                           <div className="space-y-1.5">
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                value={opexFormulaDraft}
-                                onChange={(e) => setOpexFormulaDraft(e.target.value)}
-                                className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-blue-400 rounded focus:outline-none"
-                                autoFocus
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    onUpdateOpexFormula(item.id, opexFormulaDraft);
-                                    setEditingOpexId(null);
-                                  }
-                                  if (e.key === 'Escape') setEditingOpexId(null);
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onUpdateOpexFormula(item.id, opexFormulaDraft);
-                                  setEditingOpexId(null);
-                                }}
-                                className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingOpexId(null)}
-                                className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
                             <div className="flex flex-wrap items-center gap-1 text-[11px]">
                               {FORMULA_PRESETS.map((pr) => (
                                 <button
@@ -1441,33 +1386,35 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                                 </button>
                               ))}
                             </div>
+                            <VisualFormulaEditor
+                              compact
+                              value={opexFormulaDraft}
+                              onChange={setOpexFormulaDraft}
+                              parameters={project.parameters}
+                              onCancel={() => setEditingOpexId(null)}
+                              onSave={() => {
+                                onUpdateOpexFormula(item.id, opexFormulaDraft);
+                                setEditingOpexId(null);
+                              }}
+                              saveLabel="Применить"
+                            />
                           </div>
                         ) : (
-                          <button
-                            type="button"
+                          <div
                             onClick={() => {
                               setEditingOpexId(item.id);
                               setOpexFormulaDraft(item.formula);
                             }}
-                            className="w-full text-left flex flex-wrap items-center gap-1 px-2 py-1 bg-slate-50 hover:bg-blue-50/40 border border-slate-200/70 rounded cursor-text"
+                            className="w-full text-left px-2 py-1 bg-slate-50 hover:bg-blue-50/40 border border-slate-200/70 rounded cursor-pointer"
                             title="Нажмите для настройки формулы драйвера"
                           >
-                            <span className="text-[11px] font-mono text-slate-400">=</span>
-                            {chips.map((c, idx) =>
-                              c.kind === 'var' ? (
-                                <span
-                                  key={idx}
-                                  className="px-1.5 py-0.5 text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200/80 rounded-xs"
-                                >
-                                  {c.label}
-                                </span>
-                              ) : (
-                                <span key={idx} className="text-[11px] font-mono text-slate-600">
-                                  {c.label}
-                                </span>
-                              )
-                            )}
-                          </button>
+                            <ReadableFormula
+                              formula={item.formula}
+                              paramNames={paramNamesMap}
+                              paramMeta={paramMeta}
+                              allowRawToggle
+                            />
+                          </div>
                         )}
                       </div>
                     );

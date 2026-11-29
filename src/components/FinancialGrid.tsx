@@ -21,7 +21,17 @@ import {
   SourceReference,
 } from '../types/model';
 import { formatNumberRu } from '../engine/calcEngine';
-import { extractFormulaIdentifiers, formulaToReadableChips } from '../engine/safeFormula';
+import {
+  extractFormulaIdentifiers,
+  transliterateToParamId,
+} from '../engine/safeFormula';
+import { buildDiffPreviewDetail, formatImpactBadges } from '../utils/diffSummary';
+import {
+  ReadableFormula,
+  VisualFormulaEditor,
+  buildParamNamesMap,
+  buildParamMetaMap,
+} from './FormulaDisplay';
 import { NavSectionKey } from './LeftNavigation';
 
 interface FinancialGridProps {
@@ -30,6 +40,11 @@ interface FinancialGridProps {
   computed: ComputedModelResult;
   previewComputed: ComputedModelResult;
   activeSection: NavSectionKey;
+  focusedRow?: {
+    section: 'parameters' | 'capex' | 'opex' | 'cashflow';
+    rowId?: string;
+    seq: number;
+  } | null;
   selectedCell: SelectedCellInfo | null;
   onSelectCell: (info: SelectedCellInfo) => void;
   onOpenSourceRef: (ref: SourceReference) => void;
@@ -47,6 +62,7 @@ interface FinancialGridProps {
   onRejectAllDiffs: () => void;
   auditFindings: AuditFinding[];
   activeScenarioId: string;
+  onOpenInspector?: () => void;
 }
 
 interface EditingCellState {
@@ -62,6 +78,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   computed,
   previewComputed,
   activeSection,
+  focusedRow,
   selectedCell,
   onSelectCell,
   onOpenSourceRef,
@@ -79,6 +96,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   onRejectAllDiffs,
   auditFindings,
   activeScenarioId,
+  onOpenInspector,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -86,12 +104,14 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   const [editingFormula, setEditingFormula] = useState<string | null>(null);
   const [addingKind, setAddingKind] = useState<'param' | 'capex' | 'opex' | null>(null);
   const [newRowName, setNewRowName] = useState('');
-  const [newParamId, setNewParamId] = useState('');
   const [newParamUnit, setNewParamUnit] = useState('т');
   const [newParamValue, setNewParamValue] = useState('100');
   const [newRowFormula, setNewRowFormula] = useState('revenue * 0.02 * inflationFactor');
   const [selectedValues, setSelectedValues] = useState<number[]>([]);
+  const [diffDetailsOpen, setDiffDetailsOpen] = useState<boolean>(true);
+  const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
   const editInputRef = useRef<HTMLInputElement>(null);
+  const gridContainerRef = useRef<HTMLDivElement>(null);
 
   const activePending = useMemo(
     () => pendingChanges.filter((c) => c.status === 'pending'),
@@ -108,14 +128,117 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
     }
   }, [editing]);
 
-  // Map param ID -> Russian Name for readable formula chips
-  const paramNamesMap = useMemo(() => {
-    const m: Record<string, string> = {};
-    previewProject.parameters.forEach((p) => {
-      m[p.id] = p.name;
-    });
-    return m;
-  }, [previewProject.parameters]);
+  // Scroll & highlight exact row when user clicks "Показать в таблице"
+  useEffect(() => {
+    if (!focusedRow) return;
+    setCollapsed((prev) => ({ ...prev, [focusedRow.section]: false }));
+    setSearchQuery('');
+
+    let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    const scrollTimer = setTimeout(() => {
+      const container = gridContainerRef.current;
+      if (!container) return;
+
+      const targetId = focusedRow.rowId;
+      let targetEl: HTMLElement | null = null;
+      if (targetId) {
+        const rows = container.querySelectorAll<HTMLElement>('tr[data-row-id]');
+        for (const row of rows) {
+          if (row.dataset.rowId === targetId) {
+            targetEl = row;
+            break;
+          }
+        }
+      }
+      if (!targetEl) {
+        targetEl = container.querySelector<HTMLElement>(
+          `tr[data-section-id="${focusedRow.section}"]`
+        );
+      }
+
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+
+      if (targetId) {
+        setHighlightedRowId(targetId);
+        clearTimer = setTimeout(() => {
+          setHighlightedRowId((curr) => (curr === targetId ? null : curr));
+        }, 2800);
+
+        // Also select Q1 cell of the focused row so Formula Bar / Inspector sync immediately
+        const activeProj = hasDiff ? previewProject : project;
+        const activeComp = hasDiff ? previewComputed : computed;
+        if (focusedRow.section === 'parameters') {
+          const p = activeProj.parameters.find((x) => x.id === targetId);
+          if (p) {
+            const val = Array.isArray(p.value) ? p.value[0] ?? 0 : p.value;
+            onSelectCell({
+              section: 'parameters',
+              rowId: p.id,
+              rowName: p.name,
+              quarterIndex: 0,
+              value: val,
+              origin: p.origin,
+              unit: p.unit,
+              sourceRef: p.sourceRef,
+            });
+          }
+        } else if (focusedRow.section === 'opex') {
+          const o = activeProj.opex.find((x) => x.id === targetId);
+          if (o) {
+            onSelectCell({
+              section: 'opex',
+              rowId: o.id,
+              rowName: o.name,
+              quarterIndex: 0,
+              value: activeComp.opexByItem[o.id]?.[0] ?? 0,
+              origin: o.origin,
+              formula: o.formula,
+              unit: 'млн ₽',
+              sourceRef: o.sourceRef,
+              upstreamIds: extractFormulaIdentifiers(o.formula),
+            });
+          }
+        } else if (focusedRow.section === 'capex') {
+          const c = activeProj.capex.find((x) => x.id === targetId);
+          if (c) {
+            onSelectCell({
+              section: 'capex',
+              rowId: c.id,
+              rowName: c.name,
+              quarterIndex: 0,
+              value: activeComp.capexByItem[c.id]?.[0] ?? c.schedule[0] ?? 0,
+              origin: c.origin,
+              unit: 'млн ₽',
+              sourceRef: c.sourceRef,
+            });
+          }
+        }
+      }
+    }, 50);
+
+    return () => {
+      clearTimeout(scrollTimer);
+      if (clearTimer) clearTimeout(clearTimer);
+    };
+  }, [focusedRow?.seq]);
+
+  // Map param ID -> Russian Name & tooltip metadata for readable formula chips
+  const paramNamesMap = useMemo(
+    () => buildParamNamesMap(previewProject, pendingChanges),
+    [previewProject, pendingChanges]
+  );
+
+  const paramMetaMap = useMemo(
+    () =>
+      buildParamMetaMap(
+        previewProject,
+        hasDiff ? previewComputed : computed,
+        selectedCell?.quarterIndex ?? 0
+      ),
+    [previewProject, hasDiff, previewComputed, computed, selectedCell?.quarterIndex]
+  );
 
   // Map row ID -> highest audit finding severity
   const auditByRow = useMemo(() => {
@@ -137,6 +260,8 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   ): ProposedChange | undefined => {
     return activePending.find((d) => {
       if (d.targetId === rowId) return true;
+      if (section === 'parameters' && d.type === 'add_parameter' && d.newParameter?.id === rowId)
+        return true;
       if (section === 'capex' && d.type === 'add_capex' && d.newCapexItem?.id === rowId)
         return true;
       if (section === 'opex' && d.type === 'add_opex' && d.newOpexItem?.id === rowId)
@@ -172,6 +297,23 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
     return text.toLowerCase().includes(searchQuery.trim().toLowerCase());
   };
 
+  const getParamDecimals = (values: number[], unit: string): number => {
+    let maxDec = 0;
+    for (const v of values) {
+      if (!Number.isFinite(v)) continue;
+      if (Math.abs(v * 100 - Math.round(v * 100)) > 1e-4) {
+        maxDec = Math.max(maxDec, 3);
+      } else if (Math.abs(v * 10 - Math.round(v * 10)) > 1e-4) {
+        maxDec = Math.max(maxDec, 2);
+      } else if (Math.abs(v - Math.round(v)) > 1e-4) {
+        maxDec = Math.max(maxDec, 1);
+      }
+    }
+    if (maxDec > 0) return maxDec;
+    if (unit === '₽/м²' || unit === 'шт.' || unit === 'чел.' || unit === '%') return 0;
+    return 1;
+  };
+
   const startEdit = (
     section: 'parameters' | 'capex',
     rowId: string,
@@ -183,7 +325,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
       section,
       rowId,
       qIdx,
-      draft: String(Math.round(currentVal * 100) / 100),
+      draft: String(Math.round(currentVal * 10000) / 10000),
     });
   };
 
@@ -389,12 +531,6 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
     },
   ];
 
-  // Render human-readable formula chips in Formula Bar
-  const activeFormulaChips = useMemo(() => {
-    if (!selectedCell?.formula) return [];
-    return formulaToReadableChips(selectedCell.formula, paramNamesMap);
-  }, [selectedCell?.formula, paramNamesMap]);
-
   const multiSum = selectedValues.reduce((a, b) => a + b, 0);
   const multiAvg = selectedValues.length > 0 ? multiSum / selectedValues.length : 0;
 
@@ -404,171 +540,321 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
       tabIndex={0}
       onKeyDown={handleCopyKeyDown}
     >
-      {/* Inline Pending AI Diff Action Banner */}
+      {/* Inline Pending AI Diff Action Banner with Before -> After Inspector */}
       {hasDiff && (
-        <div className="px-4 py-2 bg-violet-50 border-b border-violet-200 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-2 text-xs text-violet-900 min-w-0">
-            <span className="font-semibold whitespace-nowrap">
-              Режим проверки правок ИИ ({activePending.length})
-            </span>
-            <span className="text-violet-400" aria-hidden="true">
-              ·
-            </span>
-            <span className="truncate text-violet-800">
-              {activePending.map((d) => d.title).join('; ')}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
+        <div className="bg-violet-50 border-b border-violet-200 shrink-0">
+          <div className="px-4 py-2 flex items-center justify-between gap-4">
             <button
               type="button"
-              onClick={onAcceptAllDiffs}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              onClick={() => setDiffDetailsOpen((v) => !v)}
+              className="flex items-center gap-2 text-xs text-violet-950 min-w-0 cursor-pointer text-left"
             >
-              <Check className="w-3.5 h-3.5" />
-              <span>Принять всё</span>
+              {diffDetailsOpen ? (
+                <ChevronDown className="w-4 h-4 text-violet-600 shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-violet-600 shrink-0" />
+              )}
+              <span className="font-semibold whitespace-nowrap">
+                Проверка правок ИИ в Diff ({activePending.length})
+              </span>
+              <span className="text-violet-400" aria-hidden="true">
+                ·
+              </span>
+              <span className="truncate text-violet-800">
+                {activePending.map((d) => d.title).join('; ')}
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={onRejectAllDiffs}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Отклонить</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDiffDetailsOpen((v) => !v)}
+                className="px-2 py-1 text-xs font-medium text-violet-800 hover:bg-violet-100 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {diffDetailsOpen ? 'Скрыть детали' : 'Показать изменения'}
+              </button>
+              <button
+                type="button"
+                onClick={onAcceptAllDiffs}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Принять всё</span>
+              </button>
+              <button
+                type="button"
+                onClick={onRejectAllDiffs}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Отклонить</span>
+              </button>
+            </div>
           </div>
+
+          {diffDetailsOpen && (
+            <div className="px-4 pb-3 pt-0.5 space-y-2 max-h-56 overflow-y-auto">
+              {activePending.map((diff) => {
+                const detail = buildDiffPreviewDetail(
+                  diff,
+                  project,
+                  computed,
+                  activeScenarioId
+                );
+                const badges = formatImpactBadges(detail.kpiImpact);
+                return (
+                  <div
+                    key={diff.id}
+                    className="p-2.5 bg-white border border-violet-200/90 rounded-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-violet-800 bg-violet-100 px-1.5 py-0.5 rounded-xs">
+                          {detail.sectionLabel}
+                        </span>
+                        <span className="font-semibold text-slate-900">{diff.title}</span>
+                        <span className="text-slate-400">·</span>
+                        <span className="text-slate-600">{detail.targetLabel}</span>
+                        {badges.map((b, i) => (
+                          <span
+                            key={i}
+                            className={`px-1.5 py-0.5 text-[10px] font-mono font-medium rounded-xs border ${
+                              b.positive
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-900 border-amber-200'
+                            }`}
+                          >
+                            {b.label}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px]">
+                        {detail.isFormulaDiff ? (
+                          <>
+                            {detail.beforeFormula ? (
+                              <div className="px-2 py-1.5 bg-red-50/90 border border-red-200/80 rounded text-red-900 space-y-0.5">
+                                <div className="font-sans font-semibold text-[10px] text-red-700">
+                                  Было:
+                                </div>
+                                <ReadableFormula
+                                  formula={detail.beforeFormula}
+                                  paramNames={paramNamesMap}
+                                  paramMeta={paramMetaMap}
+                                  tone="before"
+                                  allowRawToggle
+                                />
+                              </div>
+                            ) : (
+                              <div className="px-2 py-1.5 bg-slate-50 border border-slate-200/80 rounded text-slate-500 font-sans text-[11px] flex items-center">
+                                Новая позиция в модели ({detail.fieldLabel})
+                              </div>
+                            )}
+                            <div className="px-2 py-1.5 bg-emerald-50/90 border border-emerald-200/80 rounded text-emerald-950 space-y-1">
+                              <div className="font-sans font-semibold text-[10px] text-emerald-700">
+                                {detail.isNewItem ? 'Добавить формулу:' : 'Станет:'}
+                              </div>
+                              {detail.afterVolumeFormula && (
+                                <div className="space-y-0.5">
+                                  <span className="text-[10px] text-slate-500">Объем выпуска:</span>{' '}
+                                  <ReadableFormula
+                                    formula={detail.afterVolumeFormula}
+                                    paramNames={paramNamesMap}
+                                    paramMeta={paramMetaMap}
+                                    tone="after"
+                                  />
+                                </div>
+                              )}
+                              {detail.afterFormula && (
+                                <ReadableFormula
+                                  formula={detail.afterFormula}
+                                  paramNames={paramNamesMap}
+                                  paramMeta={paramMetaMap}
+                                  tone="after"
+                                  allowRawToggle
+                                />
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            {detail.beforeText ? (
+                              <div className="px-2 py-1 bg-red-50/90 border border-red-200/80 rounded text-red-900 font-mono break-words">
+                                <span className="font-sans font-semibold text-[10px] text-red-700 mr-1.5">
+                                  Было:
+                                </span>
+                                {detail.beforeText}
+                              </div>
+                            ) : (
+                              <div className="px-2 py-1 bg-slate-50 border border-slate-200/80 rounded text-slate-500 font-sans text-[11px]">
+                                Новая позиция в модели ({detail.fieldLabel})
+                              </div>
+                            )}
+                            <div className="px-2 py-1 bg-emerald-50/90 border border-emerald-200/80 rounded text-emerald-950 font-mono break-words">
+                              <span className="font-sans font-semibold text-[10px] text-emerald-700 mr-1.5">
+                                {detail.isNewItem ? 'Добавить:' : 'Станет:'}
+                              </span>
+                              {detail.afterText}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onRejectDiff(diff.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 bg-slate-100 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Отклонить</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAcceptDiff(diff.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer transition-colors"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Применить</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
       {/* Excel-Style Formula Bar + Search + Multi-Select Readout */}
-      <div className="px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
-        {/* Left: Formula Bar with Human-Readable Chips */}
-        <div className="flex items-center gap-2.5 flex-1 min-w-0">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 shrink-0">
-            <FunctionSquare className="w-3.5 h-3.5 text-slate-400" />
-            <span className="max-w-[160px] truncate text-slate-700 font-semibold">
-              {selectedCell ? selectedCell.rowName : 'Выберите ячейку'}
-            </span>
+      <div className="bg-white border-b border-slate-200 shrink-0">
+        <div className="px-4 py-2 flex items-center justify-between gap-4">
+          {/* Left: Formula Bar with Human-Readable Russian Chips */}
+          <div className="flex items-center gap-2.5 flex-1 min-w-0">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 shrink-0">
+              <FunctionSquare className="w-3.5 h-3.5 text-slate-400" />
+              <span className="max-w-[170px] truncate text-slate-700 font-semibold">
+                {selectedCell ? selectedCell.rowName : 'Выберите ячейку'}
+              </span>
+            </div>
+
+            <div className="h-4 w-px bg-slate-200 shrink-0" />
+
+            {selectedCell?.formula ? (
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <div
+                  onClick={() => {
+                    if (selectedCell.section === 'opex' && isBaseScenario) {
+                      setEditingFormula(selectedCell.formula ?? '');
+                    }
+                  }}
+                  title={
+                    selectedCell.section === 'opex' && isBaseScenario
+                      ? 'Нажмите, чтобы открыть конструктор формулы'
+                      : undefined
+                  }
+                  className={`flex items-center overflow-x-auto py-0.5 flex-1 min-w-0 ${
+                    selectedCell.section === 'opex' && isBaseScenario
+                      ? 'cursor-pointer hover:bg-slate-50 px-1.5 rounded'
+                      : ''
+                  }`}
+                >
+                  <ReadableFormula
+                    formula={editingFormula !== null ? editingFormula : selectedCell.formula}
+                    paramNames={paramNamesMap}
+                    paramMeta={paramMetaMap}
+                    allowRawToggle={editingFormula === null}
+                  />
+                </div>
+                {selectedCell.section === 'opex' && isBaseScenario && editingFormula === null && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingFormula(selectedCell.formula ?? '')}
+                    className="px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Конструктор
+                  </button>
+                )}
+                {selectedCell.rowId === 'cf_depr' && (() => {
+                  const q = selectedCell.quarterIndex ?? 0;
+                  const activeDepr = (displayComputed.depreciationByItem ?? []).filter(
+                    (d) => (d.values[q] ?? 0) > 0
+                  );
+                  return (
+                    <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded truncate max-w-[340px]">
+                      {activeDepr.length > 0
+                        ? activeDepr
+                            .map((d) => `${d.name.split(' ')[0]}: −${formatNumberRu(d.values[q], 2)}`)
+                            .join(' + ')
+                        : 'Объекты CAPEX ещё не введены в эксплуатацию'}
+                    </span>
+                  );
+                })()}
+                {selectedCell.section === 'cashflow' && onOpenInspector && (
+                  <button
+                    type="button"
+                    onClick={onOpenInspector}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 border border-slate-200 rounded cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Расшифровка
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="text-xs text-slate-400 truncate">
+                {selectedCell
+                  ? `${formatNumberRu(selectedCell.value, 2)} ${selectedCell.unit ?? ''} · Двойной клик по синей ячейке для редактирования`
+                  : 'Кликните по любой ячейке для просмотра формулы и первоисточника'}
+              </span>
+            )}
           </div>
 
-          <div className="h-4 w-px bg-slate-200 shrink-0" />
+          {/* Right: Multi-select Sum/Avg + Search */}
+          <div className="flex items-center gap-3 shrink-0">
+            {selectedValues.length > 1 && (
+              <div className="text-xs font-mono tabular-nums text-slate-500 hidden xl:flex items-center gap-2">
+                <span>Выбрано: {selectedValues.length}</span>
+                <span aria-hidden="true">·</span>
+                <span>Сумма: {formatNumberRu(multiSum, 1)}</span>
+                <span aria-hidden="true">·</span>
+                <span>Среднее: {formatNumberRu(multiAvg, 1)}</span>
+              </div>
+            )}
 
-          {selectedCell?.section === 'opex' && editingFormula !== null ? (
-            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
-                value={editingFormula}
-                onChange={(e) => setEditingFormula(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    onUpdateOpexFormula(selectedCell.rowId, editingFormula);
-                    setEditingFormula(null);
-                  } else if (e.key === 'Escape') {
-                    setEditingFormula(null);
-                  }
-                }}
-                className="flex-1 px-2 py-1 text-xs font-mono text-slate-900 bg-blue-50/40 border border-blue-400 rounded-md focus:outline-none"
-                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Поиск статьи..."
+                className="w-44 pl-8 pr-2.5 py-1 text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
               />
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateOpexFormula(selectedCell.rowId, editingFormula);
-                  setEditingFormula(null);
-                }}
-                className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
-                title="Сохранить формулу"
-              >
-                <Check className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setEditingFormula(null)}
-                className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
-                title="Отмена"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
             </div>
-          ) : selectedCell?.formula ? (
-            <div
-              onClick={() => {
-                if (selectedCell.section === 'opex' && isBaseScenario) {
-                  setEditingFormula(selectedCell.formula ?? '');
-                }
-              }}
-              title={
-                selectedCell.section === 'opex'
-                  ? 'Нажмите, чтобы редактировать формулу драйвера'
-                  : selectedCell.formula
-              }
-              className={`flex items-center gap-1 overflow-x-auto py-0.5 flex-1 min-w-0 ${
-                selectedCell.section === 'opex' && isBaseScenario
-                  ? 'cursor-text hover:bg-slate-50 px-1.5 rounded'
-                  : ''
-              }`}
-            >
-              <span className="text-xs font-mono text-slate-400 mr-0.5">=</span>
-              {activeFormulaChips.map((chip, idx) =>
-                chip.kind === 'var' ? (
-                  <span
-                    key={idx}
-                    className="px-1.5 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200/80 rounded-xs whitespace-nowrap"
-                  >
-                    {chip.label}
-                  </span>
-                ) : chip.kind === 'fn' ? (
-                  <span
-                    key={idx}
-                    className="text-[11px] font-mono font-semibold text-blue-700 whitespace-nowrap"
-                  >
-                    {chip.label}
-                  </span>
-                ) : (
-                  <span
-                    key={idx}
-                    className="text-xs font-mono text-slate-600 whitespace-nowrap"
-                  >
-                    {chip.label}
-                  </span>
-                )
-              )}
-            </div>
-          ) : (
-            <span className="text-xs text-slate-400 truncate">
-              {selectedCell
-                ? `${formatNumberRu(selectedCell.value, 2)} ${selectedCell.unit ?? ''} · Двойной клик по синей ячейке для редактирования`
-                : 'Кликните по любой ячейке для просмотра формулы и первоисточника'}
-            </span>
-          )}
-        </div>
-
-        {/* Right: Multi-select Sum/Avg + Search */}
-        <div className="flex items-center gap-3 shrink-0">
-          {selectedValues.length > 1 && (
-            <div className="text-xs font-mono tabular-nums text-slate-500 hidden xl:flex items-center gap-2">
-              <span>Выбрано: {selectedValues.length}</span>
-              <span aria-hidden="true">·</span>
-              <span>Сумма: {formatNumberRu(multiSum, 1)}</span>
-              <span aria-hidden="true">·</span>
-              <span>Среднее: {formatNumberRu(multiAvg, 1)}</span>
-            </div>
-          )}
-
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Поиск статьи..."
-              className="w-44 pl-8 pr-2.5 py-1 text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
-            />
           </div>
         </div>
+
+        {/* Click-to-build Russian Visual Formula Editor when editing an OPEX formula */}
+        {selectedCell?.section === 'opex' && editingFormula !== null && (
+          <div className="px-4 pb-3 pt-1 border-t border-slate-100 bg-slate-50/70">
+            <VisualFormulaEditor
+              value={editingFormula}
+              onChange={setEditingFormula}
+              parameters={previewProject.parameters}
+              extraParamNames={paramNamesMap}
+              compact
+              saveLabel="Применить формулу"
+              onSave={() => {
+                onUpdateOpexFormula(selectedCell.rowId, editingFormula);
+                setEditingFormula(null);
+              }}
+              onCancel={() => setEditingFormula(null)}
+            />
+          </div>
+        )}
       </div>
 
       {/* Main Dense Spreadsheet Grid */}
-      <div className="flex-1 overflow-auto">
+      <div ref={gridContainerRef} className="flex-1 overflow-auto">
         <table className="w-full border-collapse text-xs">
           <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
             <tr className="h-9">
@@ -596,7 +882,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
             {/* ==================== LAYER 1: PARAMETERS ==================== */}
             {showParams && (
               <>
-                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                <tr data-section-id="parameters" className="bg-slate-100/70 hover:bg-slate-100">
                   <td
                     colSpan={PERIODS.length + 3}
                     className="px-3 py-1.5 font-semibold text-slate-800"
@@ -623,7 +909,6 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                           onClick={() => {
                             setAddingKind('param');
                             setNewRowName('');
-                            setNewParamId('');
                             setNewParamUnit('т');
                             setNewParamValue('100');
                           }}
@@ -644,12 +929,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                         onSubmit={(e) => {
                           e.preventDefault();
                           if (!newRowName.trim()) return;
-                          const cleanId = (
-                            newParamId.trim() ||
-                            `param_${Date.now().toString().slice(-4)}`
-                          )
-                            .replace(/[^a-zA-Z0-9_]/g, '_')
-                            .toLowerCase();
+                          const cleanId = transliterateToParamId(newRowName);
                           onAddManualParameter({
                             id: cleanId,
                             name: newRowName.trim(),
@@ -664,23 +944,16 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                           type="text"
                           value={newRowName}
                           onChange={(e) => setNewRowName(e.target.value)}
-                          placeholder="Название (напр. Содержание Fe в руде)"
+                          placeholder="Название параметра (напр. Содержание Fe в руде)"
                           autoFocus
-                          className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded w-60 focus:outline-none focus:border-blue-500"
-                        />
-                        <input
-                          type="text"
-                          value={newParamId}
-                          onChange={(e) => setNewParamId(e.target.value)}
-                          placeholder="Код DSL (напр. fe_grade_pct)"
-                          className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded w-44 focus:outline-none focus:border-blue-500"
+                          className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded w-72 focus:outline-none focus:border-blue-500"
                         />
                         <input
                           type="text"
                           value={newParamUnit}
                           onChange={(e) => setNewParamUnit(e.target.value)}
-                          placeholder="Ед."
-                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-20 focus:outline-none"
+                          placeholder="Ед. изм."
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-24 focus:outline-none focus:border-blue-500"
                         />
                         <input
                           type="number"
@@ -688,7 +961,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                           value={newParamValue}
                           onChange={(e) => setNewParamValue(e.target.value)}
                           placeholder="Значение"
-                          className="px-2 py-1 text-xs font-mono text-right bg-white border border-slate-300 rounded w-24 focus:outline-none"
+                          className="px-2 py-1 text-xs font-mono text-right bg-white border border-slate-300 rounded w-28 focus:outline-none focus:border-blue-500"
                         />
                         <button
                           type="submit"
@@ -713,6 +986,8 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                     .filter((p) => matchesSearch(p.name))
                     .map((param) => {
                       const origParam = project.parameters.find((x) => x.id === param.id);
+                      const isNewlyAdded = hasDiff && !origParam;
+                      const isHighlighted = highlightedRowId === param.id;
                       const rowDiff = findRowDiff('parameters', param.id);
                       const audit = auditByRow[param.id];
 
@@ -725,27 +1000,50 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                       const vals = getVals(param);
                       const oldVals = getVals(origParam);
                       const avgVal = vals.reduce((a, b) => a + b, 0) / vals.length;
+                      const paramDecimals = getParamDecimals(
+                        hasDiff ? [...vals, ...oldVals] : vals,
+                        param.unit
+                      );
+                      const avgDecimals = Math.max(
+                        paramDecimals,
+                        Math.abs(avgVal - Math.round(avgVal)) > 1e-4 ? 1 : 0
+                      );
 
                       return (
                         <tr
                           key={param.id}
+                          data-row-id={param.id}
                           className={`h-9 hover:bg-slate-50/90 transition-colors ${
-                            param.origin === 'ai_proposed' ? 'bg-violet-50/40' : ''
+                            isHighlighted
+                              ? 'bg-blue-50/90 ring-2 ring-inset ring-blue-500'
+                              : isNewlyAdded
+                                ? 'bg-emerald-50/60'
+                                : param.origin === 'ai_proposed'
+                                  ? 'bg-violet-50/40'
+                                  : ''
                           }`}
                         >
                           <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
                             <div className="flex items-center justify-between gap-1.5">
-                              <span
-                                className={`truncate text-slate-800 ${
-                                  audit
-                                    ? audit.severity === 'error'
-                                      ? 'audit-underline-error'
-                                      : 'audit-underline'
-                                    : ''
-                                }`}
-                              >
-                                {param.name}
-                              </span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`truncate text-slate-800 ${
+                                    audit
+                                      ? audit.severity === 'error'
+                                        ? 'audit-underline-error'
+                                        : 'audit-underline'
+                                      : ''
+                                  }`}
+                                  title={param.name}
+                                >
+                                  {param.name}
+                                </span>
+                                {isNewlyAdded && (
+                                  <span className="text-[10px] font-semibold text-emerald-700 shrink-0">
+                                    Новый
+                                  </span>
+                                )}
+                              </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 {param.sourceRef && (
                                   <button
@@ -785,7 +1083,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                           </td>
                           {vals.map((val, qIdx) => {
                             const oldVal = oldVals[qIdx];
-                            const changed = hasDiff && Math.abs(val - oldVal) > 0.005;
+                            const changed = hasDiff && Math.abs(val - oldVal) > 0.0005;
                             const isSelected =
                               selectedCell?.rowId === param.id &&
                               selectedCell?.quarterIndex === qIdx;
@@ -837,32 +1135,22 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                                 ) : changed ? (
                                   <div className="flex flex-col items-end leading-tight py-0.5">
                                     <span className="text-[10px] line-through text-red-600/80">
-                                      {formatNumberRu(oldVal, param.unit === '%' ? 0 : 1)}
+                                      {formatNumberRu(oldVal, paramDecimals)}
                                     </span>
                                     <span className="text-emerald-800 font-semibold">
-                                      {formatNumberRu(val, param.unit === '%' ? 0 : 1)}
+                                      {formatNumberRu(val, paramDecimals)}
                                     </span>
                                   </div>
                                 ) : (
                                   <span className={getCellTextColor(param.origin, val)}>
-                                    {formatNumberRu(
-                                      val,
-                                      param.unit === '₽/м²' || param.unit === 'шт.' || param.unit === 'чел.' || param.unit === '%'
-                                        ? 0
-                                        : 1
-                                    )}
+                                    {formatNumberRu(val, paramDecimals)}
                                   </span>
                                 )}
                               </td>
                             );
                           })}
                           <td className="px-3 text-right font-mono tabular-nums font-medium text-slate-600 bg-slate-50/60">
-                            {formatNumberRu(
-                              avgVal,
-                              param.unit === '₽/м²' || param.unit === 'шт.' || param.unit === 'чел.'
-                                ? 0
-                                : 1
-                            )}
+                            {formatNumberRu(avgVal, avgDecimals)}
                           </td>
                         </tr>
                       );
@@ -873,7 +1161,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
             {/* ==================== LAYER 2A: CAPEX ==================== */}
             {showCapex && (
               <>
-                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                <tr data-section-id="capex" className="bg-slate-100/70 hover:bg-slate-100">
                   <td
                     colSpan={PERIODS.length + 3}
                     className="px-3 py-1.5 font-semibold text-slate-800"
@@ -964,15 +1252,20 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                       const oldTotal = oldVals.reduce((a, b) => a + b, 0);
                       const audit = auditByRow[item.id];
 
+                      const isHighlighted = highlightedRowId === item.id;
+
                       return (
                         <tr
                           key={item.id}
+                          data-row-id={item.id}
                           className={`h-9 hover:bg-slate-50/90 transition-colors ${
-                            isNewlyAdded
-                              ? 'bg-emerald-50/60'
-                              : item.origin === 'ai_proposed'
-                                ? 'bg-violet-50/50'
-                                : ''
+                            isHighlighted
+                              ? 'bg-blue-50/90 ring-2 ring-inset ring-blue-500'
+                              : isNewlyAdded
+                                ? 'bg-emerald-50/60'
+                                : item.origin === 'ai_proposed'
+                                  ? 'bg-violet-50/50'
+                                  : ''
                           }`}
                         >
                           <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
@@ -1147,7 +1440,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
             {/* ==================== LAYER 2B: OPEX ==================== */}
             {showOpex && (
               <>
-                <tr className="bg-slate-100/70 hover:bg-slate-100">
+                <tr data-section-id="opex" className="bg-slate-100/70 hover:bg-slate-100">
                   <td
                     colSpan={PERIODS.length + 3}
                     className="px-3 py-1.5 font-semibold text-slate-800"
@@ -1184,43 +1477,46 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                 </tr>
 
                 {addingKind === 'opex' && (
-                  <tr className="bg-blue-50/50 h-11">
-                    <td colSpan={PERIODS.length + 3} className="px-3 py-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          value={newRowName}
-                          onChange={(e) => setNewRowName(e.target.value)}
-                          placeholder="Название статьи OPEX (например, Логистика)"
-                          className="w-56 px-2.5 py-1 text-xs bg-white border border-blue-300 rounded-md focus:outline-none"
-                          autoFocus
-                        />
-                        <input
-                          type="text"
+                  <tr className="bg-blue-50/40">
+                    <td colSpan={PERIODS.length + 3} className="px-3 py-2.5">
+                      <div className="space-y-2 max-w-4xl">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={newRowName}
+                            onChange={(e) => setNewRowName(e.target.value)}
+                            placeholder="Название новой статьи OPEX (например, Логистика и отгрузка)"
+                            className="flex-1 min-w-[260px] px-2.5 py-1.5 text-xs bg-white border border-blue-300 rounded-md focus:outline-none focus:border-blue-600"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (newRowName.trim() && newRowFormula.trim()) {
+                                onAddManualOpex(newRowName.trim(), newRowFormula.trim());
+                                setAddingKind(null);
+                              }
+                            }}
+                            disabled={!newRowName.trim() || !newRowFormula.trim()}
+                            className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md cursor-pointer"
+                          >
+                            Добавить статью
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAddingKind(null)}
+                            className="px-2.5 py-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                        <VisualFormulaEditor
                           value={newRowFormula}
-                          onChange={(e) => setNewRowFormula(e.target.value)}
-                          placeholder="Формула DSL, напр.: max(revenue * 0.03, 1.0)"
-                          className="flex-1 min-w-[240px] px-2.5 py-1 text-xs font-mono bg-white border border-blue-300 rounded-md focus:outline-none"
+                          onChange={setNewRowFormula}
+                          parameters={previewProject.parameters}
+                          extraParamNames={paramNamesMap}
+                          compact
                         />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (newRowName.trim() && newRowFormula.trim()) {
-                              onAddManualOpex(newRowName.trim(), newRowFormula.trim());
-                              setAddingKind(null);
-                            }
-                          }}
-                          className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 rounded-md cursor-pointer"
-                        >
-                          Добавить
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAddingKind(null)}
-                          className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
-                        >
-                          Отмена
-                        </button>
                       </div>
                     </td>
                   </tr>
@@ -1241,15 +1537,20 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                       const audit = auditByRow[item.id];
                       const upstream = extractFormulaIdentifiers(item.formula);
 
+                      const isHighlighted = highlightedRowId === item.id;
+
                       return (
                         <tr
                           key={item.id}
+                          data-row-id={item.id}
                           className={`h-9 hover:bg-slate-50/90 transition-colors ${
-                            isNewlyAdded
-                              ? 'bg-emerald-50/60'
-                              : item.origin === 'ai_proposed'
-                                ? 'bg-violet-50/50'
-                                : ''
+                            isHighlighted
+                              ? 'bg-blue-50/90 ring-2 ring-inset ring-blue-500'
+                              : isNewlyAdded
+                                ? 'bg-emerald-50/60'
+                                : item.origin === 'ai_proposed'
+                                  ? 'bg-violet-50/50'
+                                  : ''
                           }`}
                         >
                           <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
@@ -1389,7 +1690,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
             {/* ==================== LAYER 3: CASHFLOW (CORE ENGINE) ==================== */}
             {showCashflow && (
               <>
-                <tr className="bg-slate-100/90 hover:bg-slate-100">
+                <tr data-section-id="cashflow" className="bg-slate-100/90 hover:bg-slate-100">
                   <td
                     colSpan={PERIODS.length + 3}
                     className="px-3 py-1.5 font-semibold text-slate-900"
@@ -1419,12 +1720,16 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                           ? displayComputed.kpis.avgEbitdaMargin
                           : row.values.reduce((a, b) => a + b, 0);
                       const audit = auditByRow[row.id];
+                      const isHighlighted = highlightedRowId === row.id;
 
                       return (
                         <tr
                           key={row.id}
+                          data-row-id={row.id}
                           className={`h-9 hover:bg-slate-50 transition-colors ${
-                            row.bgClass ?? ''
+                            isHighlighted
+                              ? 'bg-blue-50/90 ring-2 ring-inset ring-blue-500'
+                              : row.bgClass ?? ''
                           } ${row.isBold ? 'font-semibold' : ''}`}
                         >
                           <td className="sticky left-0 bg-inherit px-3 border-r border-slate-200 max-w-[320px]">
