@@ -14,7 +14,9 @@ import type {
   DemoKnowledgeUploadTemplate,
   ExcelReviewDraft,
   KnowledgeCitation,
+  KnowledgeConflictNotice,
   KnowledgeDocCategory,
+  KnowledgeDocStatus,
   KnowledgeDocument,
   KnowledgeQueryResponse,
   KnowledgeStorePublicView,
@@ -23,6 +25,7 @@ import type {
   OntologyRelation,
   OntologyRelationType,
   PastProjectRecord,
+  TimelineReconcileSummary,
 } from './knowledge';
 
 /**
@@ -71,6 +74,8 @@ export interface AgentChatRequest {
   project: FinancialProject;
   activeScenarioId: string;
   history?: Array<{ sender: string; text: string }>;
+  /** Optional explicit calculation date/year override (YYYY-MM-DD or YYYY) */
+  asOfDate?: string;
 }
 
 export interface AgentChatResponse {
@@ -97,6 +102,7 @@ export interface AgentIngestResponse {
 export interface AgentAuditRequest {
   project: FinancialProject;
   activeScenarioId: string;
+  asOfDate?: string;
 }
 
 export interface AgentAuditResponse {
@@ -119,6 +125,10 @@ export interface KnowledgeIngestRequest {
   mimeType?: string;
   base64Data?: string;
   textContent?: string;
+  version?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
+  supersedesDocId?: string;
 }
 
 export interface KnowledgeIngestResponse {
@@ -128,15 +138,45 @@ export interface KnowledgeIngestResponse {
   addedEntities: OntologyEntity[];
   addedRelations: OntologyRelation[];
   addedPastProject?: PastProjectRecord;
+  supersededDoc?: { id: string; name: string; effectiveTo?: string | null } | null;
+  supersedeMatchMode?: 'manual' | 'auto_ai' | 'auto_heuristic' | 'none';
+  supersedeReason?: string;
+  autoDetectedEffectiveFrom?: boolean;
+  autoDetectedFamily?: string;
+  conflictsDetected?: KnowledgeConflictNotice[];
+  updatedEntitiesCount?: number;
+  reconcileSummary?: TimelineReconcileSummary;
   store: KnowledgeStorePublicView;
 }
 
 export interface KnowledgeQueryRequest {
   query: string;
   project?: FinancialProject;
+  /** Calculation date (YYYY-MM-DD) or year (YYYY) for temporal filtering */
+  asOfDate?: string;
+  /** Whether to include archived documents */
+  includeArchived?: boolean;
 }
 
 export type KnowledgeQueryApiResponse = KnowledgeQueryResponse;
+
+export interface UpdateKnowledgeDocumentRequest {
+  status?: KnowledgeDocStatus;
+  version?: string;
+  effectiveFrom?: string | null;
+  effectiveTo?: string | null;
+  supersedesDocId?: string | null;
+}
+
+export interface UpdateKnowledgeDocumentResponse {
+  document: KnowledgeDocument;
+  store: KnowledgeStorePublicView;
+}
+
+export interface ReconcileKnowledgeTimelinesResponse {
+  summary: TimelineReconcileSummary;
+  store: KnowledgeStorePublicView;
+}
 
 export interface CreateOntologyEntityRequest {
   name: string;
@@ -146,6 +186,8 @@ export interface CreateOntologyEntityRequest {
   typicalRange?: string;
   dslFormulaTemplate?: string;
   description: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
 }
 
 export interface CreateOntologyEntityResponse {

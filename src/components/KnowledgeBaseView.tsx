@@ -13,8 +13,12 @@ import {
   CheckCircle2,
   Sparkles,
   X,
+  AlertTriangle,
+  Calendar,
 } from 'lucide-react';
 import {
+  DemoKnowledgeUploadTemplate,
+  KnowledgeConflictNotice,
   KnowledgeDocCategory,
   KnowledgeQueryResponse,
   KnowledgeStorePublicView,
@@ -22,7 +26,10 @@ import {
   OntologyRelationType,
 } from '../../shared/contracts/knowledge';
 import { FinancialProject } from '../../shared/contracts/model';
-import type { KnowledgeIngestRequest } from '../../shared/contracts/api';
+import type {
+  KnowledgeIngestRequest,
+  UpdateKnowledgeDocumentRequest,
+} from '../../shared/contracts/api';
 import { apiClient } from '../api/client';
 import { ExcelKnowledgeWizardModal } from './ExcelKnowledgeWizardModal';
 import {
@@ -31,53 +38,59 @@ import {
   buildParamNamesMap,
 } from './FormulaDisplay';
 import {
-  CATEGORY_LABELS,
   ENTITY_KIND_LABELS,
   RELATION_TYPE_LABELS,
   KbSubTab,
+  KnowledgeFocusTarget,
   fileToBase64,
+  formatValidityPeriodRu,
 } from '../features/knowledge/constants';
 import { PastProjectsTab } from '../features/knowledge/PastProjectsTab';
-import { DocumentsTab } from '../features/knowledge/DocumentsTab';
+import {
+  DocumentsTab,
+  type DocStatusFilter,
+  type DocYearFilter,
+} from '../features/knowledge/DocumentsTab';
 import { SearchConsoleTab } from '../features/knowledge/SearchConsoleTab';
-
-interface DemoTemplate {
-  id: string;
-  title: string;
-  fileName: string;
-  category: KnowledgeDocCategory;
-  industry: string;
-  description: string;
-  textContent: string;
-}
+import { ParameterTimelinePanel } from '../features/knowledge/ParameterTimelinePanel';
 
 interface KnowledgeBaseViewProps {
   project: FinancialProject;
+  focusedTarget?: KnowledgeFocusTarget | null;
   onAskAgentWithPrompt: (prompt: string) => void;
   onNotify: (msg: string) => void;
 }
 
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   project,
+  focusedTarget,
   onAskAgentWithPrompt,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<KbSubTab>('ontology');
   const [store, setStore] = useState<KnowledgeStorePublicView | null>(null);
-  const [demoTemplates, setDemoTemplates] = useState<DemoTemplate[]>([]);
+  const [demoTemplates, setDemoTemplates] = useState<DemoKnowledgeUploadTemplate[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
   // Upload drawer state
   const [showUploadPanel, setShowUploadPanel] = useState<boolean>(false);
   const [excelWizardOpen, setExcelWizardOpen] = useState<boolean>(false);
-  const [uploadCategory, setUploadCategory] = useState<KnowledgeDocCategory>('past_excel_project');
+  const [uploadCategory, setUploadCategory] = useState<KnowledgeDocCategory>('methodology');
   const [uploadIndustry, setUploadIndustry] = useState<string>(project.industry);
   const [uploadFileName, setUploadFileName] = useState<string>('');
   const [uploadText, setUploadText] = useState<string>('');
-  const [uploadFileObj, setUploadFileObj] = useState<File | null>(null);
+  const [uploadVersion, setUploadVersion] = useState<string>('');
+  const [uploadEffectiveFrom, setUploadEffectiveFrom] = useState<string>('');
+  const [uploadEffectiveTo, setUploadEffectiveTo] = useState<string>('');
+  const [uploadSupersedesDocId, setUploadSupersedesDocId] = useState<string>('');
+  const [showManualTemporalFields, setShowManualTemporalFields] = useState<boolean>(false);
+  const [uploadFilesQueue, setUploadFilesQueue] = useState<File[]>([]);
+  const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const [isIngesting, setIsIngesting] = useState<boolean>(false);
+  const [isReconciling, setIsReconciling] = useState<boolean>(false);
   const [lastIngestSummary, setLastIngestSummary] = useState<string | null>(null);
+  const [lastIngestConflicts, setLastIngestConflicts] = useState<KnowledgeConflictNotice[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Ontology state
@@ -104,10 +117,14 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
   // Documents filter & expansion
   const [docCategoryFilter, setDocCategoryFilter] = useState<'all' | KnowledgeDocCategory>('all');
+  const [docStatusFilter, setDocStatusFilter] = useState<DocStatusFilter>('all');
+  const [docYearFilter, setDocYearFilter] = useState<DocYearFilter>('all');
   const [expandedDocs, setExpandedDocs] = useState<Record<string, boolean>>({});
 
   // Hybrid Search console state
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchAsOfDate, setSearchAsOfDate] = useState<string>('');
+  const [searchIncludeArchived, setSearchIncludeArchived] = useState<boolean>(false);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [searchResult, setSearchResult] = useState<KnowledgeQueryResponse | null>(null);
 
@@ -125,9 +142,54 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     }
   };
 
+  const [highlightedDocId, setHighlightedDocId] = useState<string | null>(null);
+  const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null);
+  const [highlightedSectionTitle, setHighlightedSectionTitle] = useState<string | null>(null);
+
   useEffect(() => {
     loadStore();
   }, []);
+
+  useEffect(() => {
+    if (!focusedTarget || !store) return;
+
+    if (focusedTarget.kind === 'rag') {
+      setSubTab('documents');
+      setDocCategoryFilter('all');
+      setDocStatusFilter('all');
+      setDocYearFilter('all');
+      const matchedDoc =
+        (focusedTarget.docId
+          ? store.documents.find((d) => d.id === focusedTarget.docId)
+          : undefined) ??
+        (focusedTarget.source
+          ? store.documents.find(
+              (d) =>
+                d.name.trim().toLowerCase() === focusedTarget.source!.trim().toLowerCase()
+            )
+          : undefined);
+      if (matchedDoc) {
+        setExpandedDocs((prev) => ({ ...prev, [matchedDoc.id]: true }));
+        setHighlightedDocId(matchedDoc.id);
+        setHighlightedChunkId(focusedTarget.chunkId ?? null);
+        setHighlightedSectionTitle(focusedTarget.title ?? null);
+      }
+      return;
+    }
+
+    if (focusedTarget.kind === 'ontology') {
+      setSubTab('ontology');
+      setOntologyFilter('all');
+      if (focusedTarget.entityId) {
+        setSelectedEntityId(focusedTarget.entityId);
+      }
+      return;
+    }
+
+    if (focusedTarget.kind === 'past_project') {
+      setSubTab('projects');
+    }
+  }, [focusedTarget, store]);
 
   const entityMap = useMemo(() => {
     const m = new Map<string, KnowledgeStorePublicView['entities'][number]>();
@@ -135,21 +197,69 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     return m;
   }, [store]);
 
-  const handleFilePick = (file: File | null) => {
-    if (!file) return;
-    setUploadFileObj(file);
-    setUploadFileName(file.name);
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
-      setUploadCategory('past_excel_project');
-    } else if (/письм|записк|протокол|memo|mail/i.test(file.name)) {
-      setUploadCategory('letter');
+  const inferCategoryFromFileName = (fileName: string): KnowledgeDocCategory => {
+    const ext = fileName.split('.').pop()?.toLowerCase();
+    if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') return 'past_excel_project';
+    if (/письм|записк|протокол|memo|mail|тариф/i.test(fileName)) return 'letter';
+    if (/норматив|справоч|benchmark/i.test(fileName)) return 'benchmark';
+    return 'methodology';
+  };
+
+  const handleFilesPick = (filesList: FileList | null) => {
+    if (!filesList || filesList.length === 0) return;
+    const files = Array.from(filesList);
+    setUploadFilesQueue(files);
+    const first = files[0];
+    setUploadFileName(files.length === 1 ? first.name : `${files.length} файлов выбрано`);
+    setUploadCategory(inferCategoryFromFileName(first.name));
+    if (files.length === 1) {
+      const ext = first.name.split('.').pop()?.toLowerCase();
+      if (ext === 'txt' || ext === 'md' || ext === 'csv') {
+        first.text().then((t) => setUploadText(t.slice(0, 18000))).catch(() => {});
+      } else {
+        setUploadText('');
+      }
     } else {
-      setUploadCategory('methodology');
+      setUploadText('');
     }
+  };
+
+  const buildFileIngestPayload = async (
+    file: File,
+    isBatch: boolean
+  ): Promise<KnowledgeIngestRequest> => {
+    const ext = file.name.split('.').pop()?.toLowerCase();
+    let base64Data: string | undefined;
+    let mimeType: string | undefined;
+    let textContent: string | undefined;
+
     if (ext === 'txt' || ext === 'md' || ext === 'csv') {
-      file.text().then((t) => setUploadText(t.slice(0, 18000))).catch(() => {});
+      textContent = !isBatch && uploadText.trim()
+        ? uploadText.trim()
+        : (await file.text()).slice(0, 24000);
+    } else if (ext === 'xlsx' || ext === 'xls' || ext === 'pdf' || ext === 'png' || ext === 'jpg') {
+      base64Data = await fileToBase64(file);
+      mimeType =
+        file.type ||
+        (ext === 'xlsx' || ext === 'xls'
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : ext === 'pdf'
+            ? 'application/pdf'
+            : 'application/octet-stream');
     }
+
+    return {
+      fileName: !isBatch && uploadFileName.trim() ? uploadFileName.trim() : file.name,
+      category: isBatch ? inferCategoryFromFileName(file.name) : uploadCategory,
+      industry: uploadIndustry,
+      mimeType,
+      base64Data,
+      textContent,
+      version: !isBatch && uploadVersion.trim() ? uploadVersion.trim() : undefined,
+      effectiveFrom: !isBatch && uploadEffectiveFrom.trim() ? uploadEffectiveFrom.trim() : undefined,
+      effectiveTo: !isBatch && uploadEffectiveTo.trim() ? uploadEffectiveTo.trim() : undefined,
+      supersedesDocId: !isBatch && uploadSupersedesDocId ? uploadSupersedesDocId : undefined,
+    };
   };
 
   const handleIngestSubmit = async (override?: {
@@ -157,74 +267,155 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     category: KnowledgeDocCategory;
     industry: string;
     textContent: string;
+    version?: string;
+    effectiveFrom?: string;
+    effectiveTo?: string | null;
+    supersedesDocId?: string;
   }) => {
     setIsIngesting(true);
+    setBatchProgress(null);
     setError(null);
     setLastIngestSummary(null);
+    setLastIngestConflicts([]);
     try {
+      // Multi-file initial / batch upload mode
+      if (!override && uploadFilesQueue.length > 1) {
+        const allConflicts: KnowledgeConflictNotice[] = [];
+        let totalChunks = 0;
+        let totalEntities = 0;
+        let latestStore = store;
+
+        for (let i = 0; i < uploadFilesQueue.length; i++) {
+          const file = uploadFilesQueue[i];
+          setBatchProgress(`Индексация ${i + 1} из ${uploadFilesQueue.length}: ${file.name}`);
+          const payload = await buildFileIngestPayload(file, true);
+          const data = await apiClient.knowledge.ingest(payload);
+          latestStore = data.store;
+          totalChunks += data.chunksIndexed;
+          totalEntities += data.addedEntities.length;
+          if (data.conflictsDetected?.length) {
+            allConflicts.push(...data.conflictsDetected);
+          }
+        }
+
+        // Run a final global timeline reconciliation pass to guarantee exact periods across all uploaded files
+        const reconciled = await apiClient.knowledge.reconcileTimelines();
+        setStore(reconciled.store ?? latestStore);
+
+        const summary = `Пакетно загружено ${uploadFilesQueue.length} документов (${totalChunks} фрагментов RAG, +${totalEntities} узлов онтологии). Сроки действия документов и ${reconciled.summary.parameterTimelinesCount} лент параметров рассчитаны автоматически.`;
+        setLastIngestSummary(summary);
+        setLastIngestConflicts(allConflicts);
+        onNotify(summary);
+
+        setUploadFilesQueue([]);
+        setUploadFileName('');
+        setUploadText('');
+        setBatchProgress(null);
+        setSubTab('documents');
+        return;
+      }
+
       let body: KnowledgeIngestRequest;
       if (override) {
         body = override;
+      } else if (uploadFilesQueue.length === 1) {
+        body = await buildFileIngestPayload(uploadFilesQueue[0], false);
       } else {
-        if (!uploadFileName.trim() && !uploadFileObj) {
-          throw new Error('Выберите файл (.xlsx, .pdf, .txt, .csv) или вставьте текст документа.');
-        }
-        let base64Data: string | undefined;
-        let mimeType: string | undefined;
-        if (uploadFileObj) {
-          const ext = uploadFileObj.name.split('.').pop()?.toLowerCase();
-          if (ext === 'xlsx' || ext === 'pdf' || ext === 'png' || ext === 'jpg') {
-            base64Data = await fileToBase64(uploadFileObj);
-            mimeType =
-              uploadFileObj.type ||
-              (ext === 'xlsx'
-                ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-                : ext === 'pdf'
-                  ? 'application/pdf'
-                  : 'application/octet-stream');
-          }
+        if (!uploadFileName.trim() && !uploadText.trim()) {
+          throw new Error('Выберите файл(ы) (.xlsx, .pdf, .txt, .csv) или вставьте текст документа.');
         }
         body = {
-          fileName: uploadFileName.trim() || uploadFileObj?.name || 'Документ_знаний.txt',
+          fileName: uploadFileName.trim() || 'Документ_знаний.txt',
           category: uploadCategory,
           industry: uploadIndustry,
-          mimeType,
-          base64Data,
           textContent: uploadText.trim() || undefined,
+          version: uploadVersion.trim() || undefined,
+          effectiveFrom: uploadEffectiveFrom.trim() || undefined,
+          effectiveTo: uploadEffectiveTo.trim() || undefined,
+          supersedesDocId: uploadSupersedesDocId || undefined,
         };
       }
 
       const data = await apiClient.knowledge.ingest(body);
 
       setStore(data.store);
-      const summary = `Проиндексировано «${data.document.name}»: ${data.chunksIndexed} фрагментов RAG (${data.embeddedCount} векторов), +${data.addedEntities.length} узлов и +${data.addedRelations.length} связей онтологии${
+      const validityLabel = formatValidityPeriodRu(
+        data.document.effectiveFrom,
+        data.document.effectiveTo
+      );
+      const autoDateTag = data.autoDetectedEffectiveFrom ? ' (дата определена автоматически)' : '';
+      const supersededPart = data.supersededDoc
+        ? ` ${
+            data.supersedeMatchMode === 'manual'
+              ? 'Заменена предыдущая редакция'
+              : 'Автоматически найдена и заменена редакция'
+          } «${data.supersededDoc.name}» (закрыта по ${data.supersededDoc.effectiveTo ?? '—'}).`
+        : data.conflictsDetected && data.conflictsDetected.length > 0
+          ? ' Частичное обновление: сроки действия затронутых параметров пересчитаны автоматически.'
+          : '';
+      const summary = `Проиндексировано «${data.document.name}»${
+        data.document.version ? ` (${data.document.version})` : ''
+      } [${validityLabel}${autoDateTag}]: ${data.chunksIndexed} фрагментов RAG (${data.embeddedCount} векторов), +${
+        data.addedEntities.length
+      } узлов и +${data.addedRelations.length} связей онтологии${
         data.addedPastProject ? `, добавлен прошлый проект «${data.addedPastProject.name}»` : ''
-      }.`;
+      }.${supersededPart}`;
       setLastIngestSummary(summary);
+      setLastIngestConflicts(data.conflictsDetected ?? []);
       onNotify(summary);
 
       // Reset form
-      setUploadFileObj(null);
+      setUploadFilesQueue([]);
       setUploadFileName('');
       setUploadText('');
+      setUploadVersion('');
+      setUploadEffectiveFrom('');
+      setUploadEffectiveTo('');
+      setUploadSupersedesDocId('');
       if (data.addedPastProject) {
         setSubTab('projects');
+      } else if (data.supersededDoc) {
+        setSubTab('documents');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка загрузки в базу знаний');
     } finally {
       setIsIngesting(false);
+      setBatchProgress(null);
     }
   };
 
-  const handleRunSearch = async (queryOverride?: string) => {
+  const handleReconcileTimelines = async () => {
+    setIsReconciling(true);
+    setError(null);
+    try {
+      const data = await apiClient.knowledge.reconcileTimelines();
+      setStore(data.store);
+      const s = data.summary;
+      onNotify(
+        `Сроки пересчитаны: лент параметров ${s.parameterTimelinesCount}, закрыто документов ${s.closedDocsCount}, обновлено норм ${s.closedEntitiesCount + s.reopenedEntitiesCount}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка пересчёта сроков');
+    } finally {
+      setIsReconciling(false);
+    }
+  };
+
+  const handleRunSearch = async (queryOverride?: string, asOfDateOverride?: string) => {
     const q = (queryOverride ?? searchQuery).trim();
     if (!q) return;
-    if (queryOverride) setSearchQuery(queryOverride);
+    if (queryOverride !== undefined) setSearchQuery(queryOverride);
+    const effectiveDate = asOfDateOverride !== undefined ? asOfDateOverride : searchAsOfDate;
     setIsSearching(true);
     setError(null);
     try {
-      const data = await apiClient.knowledge.query({ query: q, project });
+      const data = await apiClient.knowledge.query({
+        query: q,
+        project,
+        asOfDate: effectiveDate.trim() || undefined,
+        includeArchived: searchIncludeArchived,
+      });
       setSearchResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка поиска по базе знаний');
@@ -275,6 +466,19 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       onNotify('Добавлена новая связь в онтологию');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось добавить связь');
+    }
+  };
+
+  const handleUpdateDocMeta = async (
+    docId: string,
+    patch: UpdateKnowledgeDocumentRequest
+  ) => {
+    try {
+      const data = await apiClient.knowledge.updateDocument(docId, patch);
+      setStore(data.store);
+      onNotify(`Обновлены параметры документа «${data.document.name}»`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось обновить параметры документа');
     }
   };
 
@@ -360,9 +564,25 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
 
   const filteredDocs = useMemo(() => {
     if (!store) return [];
-    if (docCategoryFilter === 'all') return store.documents;
-    return store.documents.filter((d) => d.category === docCategoryFilter);
-  }, [store, docCategoryFilter]);
+    return store.documents.filter((doc) => {
+      if (docCategoryFilter !== 'all' && doc.category !== docCategoryFilter) {
+        return false;
+      }
+      if (docStatusFilter === 'active' && doc.status !== 'active') {
+        return false;
+      }
+      if (docStatusFilter === 'historical' && doc.status === 'active') {
+        return false;
+      }
+      if (docYearFilter !== 'all') {
+        if (doc.status === 'archived') return false;
+        const probeDate = `${docYearFilter}-07-01`;
+        if (doc.effectiveFrom && probeDate < doc.effectiveFrom) return false;
+        if (doc.effectiveTo && probeDate > doc.effectiveTo) return false;
+      }
+      return true;
+    });
+  }, [store, docCategoryFilter, docStatusFilter, docYearFilter]);
 
   if (isLoading && !store) {
     return (
@@ -430,7 +650,10 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
               <div className="px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-lg">
                 <div className="text-[11px] text-slate-500">Документы в RAG</div>
                 <div className="text-base font-bold font-mono tabular-nums text-blue-700 mt-0.5">
-                  {store.stats.documentsCount}
+                  {store.stats.activeDocumentsCount ?? store.stats.documentsCount}{' '}
+                  <span className="text-[11px] font-normal text-slate-500">
+                    акт. / {store.stats.documentsCount} всего
+                  </span>
                 </div>
               </div>
               <div className="px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-lg">
@@ -459,9 +682,26 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
           )}
 
           {lastIngestSummary && (
-            <div className="px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-900 flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-              <span>{lastIngestSummary}</span>
+            <div className="px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-900 space-y-1.5">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <span>{lastIngestSummary}</span>
+              </div>
+              {lastIngestConflicts.length > 0 && (
+                <div className="pl-6 pt-1 border-t border-emerald-200/70 space-y-1">
+                  <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-900">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Обнаружены обновления норм в онтологии ({lastIngestConflicts.length}):</span>
+                  </div>
+                  {lastIngestConflicts.map((c, idx) => (
+                    <div key={`${c.entityId}-${idx}`} className="text-[11px] text-amber-900">
+                      • <strong>{c.entityName}</strong>: {c.previousValue || '—'} →{' '}
+                      <span className="font-mono font-semibold">{c.newValue}</span>
+                      {c.previousSourceDoc ? ` (ранее: ${c.previousSourceDoc})` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -525,8 +765,9 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                   <input
                     ref={fileInputRef}
                     type="file"
+                    multiple
                     accept=".xlsx,.xls,.csv,.pdf,.txt,.md"
-                    onChange={(e) => handleFilePick(e.target.files?.[0] ?? null)}
+                    onChange={(e) => handleFilesPick(e.target.files)}
                     className="hidden"
                   />
                   <button
@@ -535,24 +776,129 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md cursor-pointer shrink-0"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>Выбрать файл (.xlsx, .pdf, .txt)</span>
+                    <span>Выбрать файл(ы) (.xlsx, .pdf, .txt)</span>
                   </button>
                   <input
                     type="text"
                     value={uploadFileName}
                     onChange={(e) => setUploadFileName(e.target.value)}
-                    placeholder="Название документа (например ФЭМ_Прокатный_Стан_2024.xlsx)"
-                    className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-600"
+                    disabled={uploadFilesQueue.length > 1}
+                    placeholder="Название документа (или выберите сразу пачку файлов)"
+                    className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-600 disabled:opacity-70"
                   />
                 </div>
 
-                <textarea
-                  rows={4}
-                  value={uploadText}
-                  onChange={(e) => setUploadText(e.target.value)}
-                  placeholder="Или вставьте текст письма, выдержку из регламента или таблицы (для .xlsx и .pdf файл разбирается автоматически на сервере)..."
-                  className="w-full px-2.5 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-600"
-                />
+                {uploadFilesQueue.length > 1 && (
+                  <div className="p-2 bg-blue-50/70 border border-blue-200 rounded-md space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-blue-900">
+                      <span>
+                        Пакетная загрузка ({uploadFilesQueue.length} файлов) — порядок не важен, сроки рассчитаются автоматически:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUploadFilesQueue([]);
+                          setUploadFileName('');
+                        }}
+                        className="text-blue-700 hover:text-blue-950 cursor-pointer shrink-0 ml-2"
+                      >
+                        Очистить
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {uploadFilesQueue.map((f) => (
+                        <span
+                          key={f.name}
+                          className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-blue-200 rounded text-slate-700"
+                        >
+                          {f.name}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {uploadFilesQueue.length <= 1 && (
+                  <textarea
+                    rows={4}
+                    value={uploadText}
+                    onChange={(e) => setUploadText(e.target.value)}
+                    placeholder="Или вставьте текст письма, выдержку из регламента или таблицы — дата начала, заменяемый документ и сроки параметров определятся автоматически..."
+                    className="w-full px-2.5 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-600"
+                  />
+                )}
+
+                {uploadFilesQueue.length <= 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowManualTemporalFields((v) => !v)}
+                      className="text-[11px] font-medium text-slate-600 hover:text-blue-700 cursor-pointer"
+                    >
+                      {showManualTemporalFields
+                        ? 'Скрыть ручные поля сроков'
+                        : 'Уточнить дату начала / заменяемый документ вручную (по умолчанию авто)'}
+                    </button>
+                  </div>
+                )}
+
+                {showManualTemporalFields && uploadFilesQueue.length <= 1 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Версия (авто)
+                      </label>
+                      <input
+                        type="text"
+                        value={uploadVersion}
+                        onChange={(e) => setUploadVersion(e.target.value)}
+                        placeholder="Определится из текста"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Действует с (авто)
+                      </label>
+                      <input
+                        type="date"
+                        value={uploadEffectiveFrom}
+                        onChange={(e) => setUploadEffectiveFrom(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Фикс. дата по (опц.)
+                      </label>
+                      <input
+                        type="date"
+                        value={uploadEffectiveTo}
+                        onChange={(e) => setUploadEffectiveTo(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Заменяет документ (авто)
+                      </label>
+                      <select
+                        value={uploadSupersedesDocId}
+                        onChange={(e) => setUploadSupersedesDocId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      >
+                        <option value="">Автопоиск предшественника</option>
+                        {store?.documents
+                          .filter((d) => d.status === 'active')
+                          .map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.name} {d.version ? `(${d.version})` : ''}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-end gap-2">
                   <button
@@ -564,12 +910,18 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                     {isIngesting ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Извлекаем формулы, онтологию и векторы...</span>
+                        <span>
+                          {batchProgress || 'Извлекаем даты, предшественников, онтологию и векторы...'}
+                        </span>
                       </>
                     ) : (
                       <>
                         <Sparkles className="w-3.5 h-3.5" />
-                        <span>Проиндексировать в базу знаний</span>
+                        <span>
+                          {uploadFilesQueue.length > 1
+                            ? `Проиндексировать пакет (${uploadFilesQueue.length} файлов)`
+                            : 'Проиндексировать в базу знаний'}
+                        </span>
                       </>
                     )}
                   </button>
@@ -600,6 +952,10 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                               category: tpl.category,
                               industry: tpl.industry,
                               textContent: tpl.textContent,
+                              version: tpl.version,
+                              effectiveFrom: tpl.effectiveFrom,
+                              effectiveTo: tpl.effectiveTo,
+                              supersedesDocId: tpl.supersedesDocId,
                             })
                           }
                           className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0 cursor-pointer disabled:opacity-50"
@@ -608,6 +964,21 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                         </button>
                       </div>
                       <div className="text-[11px] text-slate-500">{tpl.description}</div>
+                      {(tpl.version || tpl.effectiveFrom) && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                          {tpl.version && (
+                            <span className="font-mono px-1 py-0.5 bg-slate-100 rounded text-slate-700">
+                              {tpl.version}
+                            </span>
+                          )}
+                          {tpl.effectiveFrom && (
+                            <span className="inline-flex items-center gap-0.5">
+                              <Calendar className="w-2.5 h-2.5" />
+                              {formatValidityPeriodRu(tpl.effectiveFrom, tpl.effectiveTo)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -645,6 +1016,17 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         {/* ==================== SUBTAB 1: ONTOLOGY GRAPH & RELATIONS ==================== */}
         {subTab === 'ontology' && store && (
           <div className="space-y-4">
+            {/* Automatic Parameter Timeline Panel (SCD Type 2) */}
+            <ParameterTimelinePanel
+              entities={store.entities}
+              documents={store.documents}
+              isReconciling={isReconciling}
+              onReconcile={handleReconcileTimelines}
+              onSelectEntity={(entId) =>
+                setSelectedEntityId((prev) => (prev === entId ? null : entId))
+              }
+            />
+
             {/* Layered Interactive Ontology Graph */}
             {svgGraph && (
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
@@ -1141,6 +1523,12 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                               {ent.typicalRange}
                             </span>
                           )}
+                          {(ent.effectiveFrom || ent.effectiveTo) && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-50/70 text-blue-800 border border-blue-200/70">
+                              <Calendar className="w-2.5 h-2.5" />
+                              {formatValidityPeriodRu(ent.effectiveFrom, ent.effectiveTo)}
+                            </span>
+                          )}
                           <span>{ent.industry}</span>
                         </div>
                       </div>
@@ -1166,13 +1554,23 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         {subTab === 'documents' && store && (
           <DocumentsTab
             documents={filteredDocs}
+            allDocuments={store.documents}
             docCategoryFilter={docCategoryFilter}
             onChangeCategoryFilter={setDocCategoryFilter}
+            docStatusFilter={docStatusFilter}
+            onChangeStatusFilter={setDocStatusFilter}
+            docYearFilter={docYearFilter}
+            onChangeYearFilter={setDocYearFilter}
             expandedDocs={expandedDocs}
             onToggleExpandDoc={(docId) =>
               setExpandedDocs((prev) => ({ ...prev, [docId]: !prev[docId] }))
             }
+            onUpdateDoc={handleUpdateDocMeta}
             onDeleteDoc={handleDeleteDoc}
+            highlightedDocId={highlightedDocId}
+            highlightedChunkId={highlightedChunkId}
+            highlightedSectionTitle={highlightedSectionTitle}
+            focusSeq={focusedTarget?.seq}
           />
         )}
 
@@ -1182,6 +1580,10 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
             projectName={project.name}
             searchQuery={searchQuery}
             onChangeSearchQuery={setSearchQuery}
+            asOfDate={searchAsOfDate}
+            onChangeAsOfDate={setSearchAsOfDate}
+            includeArchived={searchIncludeArchived}
+            onChangeIncludeArchived={setSearchIncludeArchived}
             isSearching={isSearching}
             searchResult={searchResult}
             paramNamesMap={paramNamesMap}

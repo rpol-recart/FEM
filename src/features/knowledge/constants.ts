@@ -1,16 +1,34 @@
 import type {
   KnowledgeDocCategory,
+  KnowledgeDocStatus,
   OntologyEntityKind,
   OntologyRelationType,
 } from '../../../shared/contracts/knowledge';
 
 export type KbSubTab = 'ontology' | 'projects' | 'documents' | 'search';
 
+export interface KnowledgeFocusTarget {
+  kind: 'rag' | 'ontology' | 'past_project';
+  docId?: string;
+  chunkId?: string;
+  entityId?: string;
+  pastProjectId?: string;
+  source?: string;
+  title?: string;
+  seq: number;
+}
+
 export const CATEGORY_LABELS: Record<KnowledgeDocCategory, string> = {
   methodology: 'Методичка / Регламент',
   letter: 'Служебное письмо',
   past_excel_project: 'Прошлый Excel-проект',
   benchmark: 'Справочник нормативов',
+};
+
+export const DOC_STATUS_LABELS: Record<KnowledgeDocStatus, string> = {
+  active: 'Актуален',
+  superseded: 'Заменён',
+  archived: 'Архив',
 };
 
 export const ENTITY_KIND_LABELS: Record<OntologyEntityKind, string> = {
@@ -33,11 +51,35 @@ export const RELATION_TYPE_LABELS: Record<OntologyRelationType, string> = {
 };
 
 export const PRESET_QUERIES = [
-  'Запрет двойной индексации OPEX и ставка налога на прибыль',
+  'Ставка WACC, налог на прибыль и тариф электроэнергии за 2025 год',
+  'Ставка WACC, налог на прибыль и тариф электроэнергии на 2026 год',
   'Какие статьи OPEX и CAPEX обязательны при вводе электропечи ДСП-120?',
   'Удельный расход электроэнергии, вскрыша и НДПИ для ГОК',
   'Нормативы ТОиР, амортизации и страхования промышленного оборудования',
 ];
+
+export function formatIsoDateRu(iso?: string | null): string {
+  if (!iso) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (!m) return iso;
+  return `${m[3]}.${m[2]}.${m[1]}`;
+}
+
+export function formatValidityPeriodRu(
+  effectiveFrom?: string,
+  effectiveTo?: string | null
+): string {
+  if (effectiveFrom && effectiveTo) {
+    return `${formatIsoDateRu(effectiveFrom)} — ${formatIsoDateRu(effectiveTo)}`;
+  }
+  if (effectiveFrom) {
+    return `с ${formatIsoDateRu(effectiveFrom)}`;
+  }
+  if (effectiveTo) {
+    return `по ${formatIsoDateRu(effectiveTo)}`;
+  }
+  return 'бессрочно';
+}
 
 export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

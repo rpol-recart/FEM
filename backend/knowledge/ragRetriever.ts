@@ -1,5 +1,6 @@
 import type {
   KnowledgeCitation,
+  KnowledgeDocument,
   KnowledgeQueryResponse,
   OntologyEntity,
   OntologyRelation,
@@ -13,15 +14,31 @@ import {
   tokenizeText,
 } from './embeddings';
 import { loadKnowledgeStore } from './store';
+import {
+  formatIsoToRu,
+  formatValidityPeriodRu,
+  isDocumentEffectiveAt,
+  isRangeEffectiveAt,
+  resolveEffectiveAsOfDate,
+} from './temporal';
+
+export interface HybridRetrievalOptions {
+  /** Explicit calculation date (YYYY-MM-DD) or year (YYYY) */
+  asOfDate?: string;
+  /** Whether archived documents should be included */
+  includeArchived?: boolean;
+}
 
 /**
- * Hybrid Knowledge Retrieval (Vector RAG + Ontology 1-hop Subgraph + Past Excel Projects Memory).
- * Used both by the interactive search console AND injected into every LLM agent prompt.
+ * Hybrid Knowledge Retrieval (Temporal Vector RAG + Ontology 1-hop Subgraph + Past Excel Projects Memory).
+ * Filters documents, chunks, entities, and relations to those effective on `effectiveAsOfDate`
+ * so calculating for 2025 pulls 2025 rates/regulations while 2026 pulls 2026+ rates/regulations.
  */
 export async function retrieveHybridKnowledge(
   query: string,
   project?: FinancialProject,
-  topK = 5
+  topK = 5,
+  options?: HybridRetrievalOptions
 ): Promise<{
   searchResult: KnowledgeQueryResponse;
   promptContext: string;
@@ -29,6 +46,35 @@ export async function retrieveHybridKnowledge(
 }> {
   const store = loadKnowledgeStore();
   await ensureChunkEmbeddings();
+
+  const includeArchived = Boolean(options?.includeArchived);
+  const effectiveAsOfDate = resolveEffectiveAsOfDate(query, options?.asOfDate, project);
+  const docsById = new Map<string, KnowledgeDocument>(store.documents.map((d) => [d.id, d]));
+
+  const isDocValid = (docId?: string): boolean => {
+    if (!docId) return true;
+    const doc = docsById.get(docId);
+    if (!doc) return true;
+    return isDocumentEffectiveAt(doc, effectiveAsOfDate, docsById, includeArchived);
+  };
+
+  const isEntityValid = (ent: OntologyEntity): boolean => {
+    const doc = ent.sourceDocId ? docsById.get(ent.sourceDocId) : undefined;
+    if (doc && doc.status === 'archived' && !includeArchived) return false;
+    if (ent.effectiveFrom !== undefined || ent.effectiveTo !== undefined) {
+      return isRangeEffectiveAt(ent.effectiveFrom, ent.effectiveTo, effectiveAsOfDate);
+    }
+    return isDocValid(ent.sourceDocId);
+  };
+
+  const isRelationValid = (rel: OntologyRelation): boolean => {
+    const doc = rel.sourceDocId ? docsById.get(rel.sourceDocId) : undefined;
+    if (doc && doc.status === 'archived' && !includeArchived) return false;
+    if (rel.effectiveFrom !== undefined || rel.effectiveTo !== undefined) {
+      return isRangeEffectiveAt(rel.effectiveFrom, rel.effectiveTo, effectiveAsOfDate);
+    }
+    return isDocValid(rel.sourceDocId);
+  };
 
   const projectContextParts: string[] = [];
   if (project) {
@@ -42,10 +88,13 @@ export async function retrieveHybridKnowledge(
   const queryTokens = tokenizeText(combinedQuery);
   const directQueryTokens = tokenizeText(query);
 
-  // 1. Vector + Lexical Hybrid RAG Search
+  // 1. Temporal Vector + Lexical Hybrid RAG Search
   const [queryVec] = await embedTextsSafe([combinedQuery.slice(0, 1500)]);
 
-  const scoredChunks = store.chunks.map((chunk) => {
+  const eligibleChunks = store.chunks.filter((ch) => isDocValid(ch.docId));
+
+  const scoredChunks = eligibleChunks.map((chunk) => {
+    const doc = docsById.get(chunk.docId);
     const lexDirect = lexicalSimilarity(directQueryTokens, `${chunk.sectionTitle} ${chunk.text}`);
     const lexFull = lexicalSimilarity(
       queryTokens,
@@ -66,16 +115,26 @@ export async function retrieveHybridKnowledge(
       finalScore += 0.04;
     }
 
-    return { chunk, score: finalScore, matchMode };
+    // Mild freshness boost for newer effective editions covering the target date
+    if (doc?.effectiveFrom && doc.effectiveFrom <= effectiveAsOfDate) {
+      const yearNum = Number(doc.effectiveFrom.slice(0, 4));
+      if (Number.isFinite(yearNum) && yearNum >= 2025) {
+        finalScore += Math.min(0.03, (yearNum - 2024) * 0.01);
+      }
+    }
+
+    return { chunk, doc, score: finalScore, matchMode };
   });
 
   scoredChunks.sort((a, b) => b.score - a.score);
   const topChunks = scoredChunks.slice(0, topK).filter((x) => x.score > 0.08);
 
-  // 2. Ontology Subgraph Retrieval (1-hop traversal + corporate rules)
-  const entityMap = new Map(store.entities.map((e) => [e.id, e]));
-  const scoredEntities = store.entities.map((ent) => {
-    const text = `${ent.name} ${ent.industry} ${ent.description} ${ent.dslFormulaTemplate ?? ''}`;
+  // 2. Temporal Ontology Subgraph Retrieval (1-hop traversal + corporate rules)
+  const activeEntities = store.entities.filter(isEntityValid);
+  const entityMap = new Map(activeEntities.map((e) => [e.id, e]));
+
+  const scoredEntities = activeEntities.map((ent) => {
+    const text = `${ent.name} ${ent.industry} ${ent.description} ${ent.typicalRange ?? ''} ${ent.dslFormulaTemplate ?? ''}`;
     let score = lexicalSimilarity(queryTokens, text);
     if (project && ent.industry.toLowerCase().includes(project.industry.toLowerCase().slice(0, 6))) {
       score += 0.25;
@@ -98,6 +157,8 @@ export async function retrieveHybridKnowledge(
   const expandedEntityIds = new Set<string>(seedEntityIds);
 
   for (const rel of store.relations) {
+    if (!entityMap.has(rel.sourceId) || !entityMap.has(rel.targetId)) continue;
+    if (!isRelationValid(rel)) continue;
     if (seedEntityIds.has(rel.sourceId) || seedEntityIds.has(rel.targetId)) {
       matchedRelationsRaw.push(rel);
       expandedEntityIds.add(rel.sourceId);
@@ -116,8 +177,15 @@ export async function retrieveHybridKnowledge(
     targetName: entityMap.get(r.targetId)?.name ?? r.targetId,
   }));
 
-  // 3. Past Excel Projects Memory Retrieval
-  const scoredProjects = store.pastProjects.map((pp) => {
+  // 3. Past Excel Projects Memory Retrieval (exclude archived past projects)
+  const eligiblePastProjects = store.pastProjects.filter((pp) => {
+    if (!pp.sourceDocId) return true;
+    const doc = docsById.get(pp.sourceDocId);
+    if (!doc) return true;
+    return includeArchived || doc.status !== 'archived';
+  });
+
+  const scoredProjects = eligiblePastProjects.map((pp) => {
     const text = `${pp.name} ${pp.industry} ${pp.keyBenchmarks.map((b) => b.metric).join(' ')} ${pp.lessonsLearned.join(' ')}`;
     let score = lexicalSimilarity(queryTokens, text);
     if (project && pp.industry.toLowerCase().includes(project.industry.toLowerCase().slice(0, 6))) {
@@ -132,10 +200,13 @@ export async function retrieveHybridKnowledge(
     .map((x) => x.pp);
 
   // 4. Structured prompt context for LLM Agents
-  const contextLines: string[] = [];
+  const contextLines: string[] = [
+    `=== АКТУАЛЬНОСТЬ НОРМАТИВОВ И ДОКУМЕНТОВ НА ДАТУ РАСЧЁТА: ${formatIsoToRu(effectiveAsOfDate)} (${effectiveAsOfDate}) ===`,
+    `Используй строго ставки, тарифы и регламенты из приведенных ниже документов, действовавших на эту дату.`,
+  ];
 
   if (matchedRelations.length > 0 || matchedEntities.length > 0) {
-    contextLines.push('=== КОРПОРАТИВНАЯ ОНТОЛОГИЯ ВЗАИМОСВЯЗЕЙ И ПРАВИЛ ===');
+    contextLines.push('\n=== КОРПОРАТИВНАЯ ОНТОЛОГИЯ ВЗАИМОСВЯЗЕЙ И ПРАВИЛ ===');
     matchedRelations.forEach((r) => {
       contextLines.push(
         `- [${r.sourceName}] --(${r.label})--> [${r.targetName}]${r.formulaHint ? ` | Шаблон DSL: ${r.formulaHint}` : ''}`
@@ -145,8 +216,12 @@ export async function retrieveHybridKnowledge(
       .filter((e) => e.dslFormulaTemplate || e.typicalRange || e.kind === 'tax_rule')
       .slice(0, 6)
       .forEach((e) => {
+        const periodTag =
+          e.effectiveFrom || e.effectiveTo
+            ? ` [действует: ${formatValidityPeriodRu(e.effectiveFrom, e.effectiveTo)}]`
+            : '';
         contextLines.push(
-          `• ${e.name}${e.typicalRange ? ` (${e.typicalRange})` : ''}: ${e.description}${e.dslFormulaTemplate ? ` | DSL: ${e.dslFormulaTemplate}` : ''}`
+          `• ${e.name}${e.typicalRange ? ` (${e.typicalRange})` : ''}${periodTag}: ${e.description}${e.dslFormulaTemplate ? ` | DSL: ${e.dslFormulaTemplate}` : ''}`
         );
       });
   }
@@ -154,8 +229,13 @@ export async function retrieveHybridKnowledge(
   if (topChunks.length > 0) {
     contextLines.push('\n=== РЕЛЕВАНТНЫЕ ФРАГМЕНТЫ МЕТОДИЧЕК, ПИСЕМ И ДОКУМЕНТОВ (RAG) ===');
     topChunks.forEach((m, idx) => {
+      const verTag = m.doc?.version ? `, ${m.doc.version}` : '';
+      const periodTag =
+        m.doc?.effectiveFrom || m.doc?.effectiveTo
+          ? `, действует: ${formatValidityPeriodRu(m.doc.effectiveFrom, m.doc.effectiveTo)}`
+          : '';
       contextLines.push(
-        `[RAG #${idx + 1} | ${m.chunk.docName} — ${m.chunk.sectionTitle}]: ${m.chunk.text}`
+        `[RAG #${idx + 1} | ${m.chunk.docName}${verTag}${periodTag} — ${m.chunk.sectionTitle}]: ${m.chunk.text}`
       );
     });
   }
@@ -180,38 +260,71 @@ export async function retrieveHybridKnowledge(
       kind: 'rag',
       title: m.chunk.sectionTitle,
       detail: m.chunk.text.slice(0, 140) + (m.chunk.text.length > 140 ? '…' : ''),
+      fullText: m.chunk.text,
       source: m.chunk.docName,
       score: Math.round(Math.min(0.99, m.score) * 100),
+      docId: m.chunk.docId,
+      chunkId: m.chunk.id,
+      version: m.doc?.version,
+      status: m.doc?.status,
+      effectiveFrom: m.doc?.effectiveFrom,
+      effectiveTo: m.doc?.effectiveTo,
     });
   });
   matchedRelations.slice(0, 2).forEach((r) => {
+    const fullDetail = r.formulaHint ? `${r.label}\nФормула: ${r.formulaHint}` : r.label;
+    const relDoc = r.sourceDocId ? docsById.get(r.sourceDocId) : undefined;
     citations.push({
       kind: 'ontology',
       title: `${r.sourceName} → ${r.targetName}`,
       detail: r.formulaHint ? `${r.label} (${r.formulaHint})` : r.label,
+      fullText: fullDetail,
       source: r.sourceDocName ?? 'Онтология ФЭМ Лаб',
+      docId: r.sourceDocId,
+      entityId: r.sourceId,
+      version: relDoc?.version,
+      effectiveFrom: r.effectiveFrom ?? relDoc?.effectiveFrom,
+      effectiveTo: r.effectiveTo !== undefined ? r.effectiveTo : relDoc?.effectiveTo,
     });
   });
   matchedPastProjects.slice(0, 1).forEach((pp) => {
+    const bm = pp.keyBenchmarks.map((b) => `• ${b.metric}: ${b.value} ${b.unit}`).join('\n');
+    const lessons = pp.lessonsLearned.map((l) => `• ${l}`).join('\n');
     citations.push({
       kind: 'past_project',
       title: pp.name,
       detail: `CAPEX ${pp.capexMln} млн ₽ · EBITDA ${pp.ebitdaMarginPct}% · IRR ${pp.irrPct ?? '—'}%`,
+      fullText: [
+        `${pp.name} (${pp.year}, ${pp.industry})`,
+        `CAPEX: ${pp.capexMln} млн ₽ · Выручка/год: ${pp.annualRevenueMln} млн ₽ · OPEX/год: ${pp.annualOpexMln} млн ₽ · EBITDA: ${pp.ebitdaMarginPct}% · IRR: ${pp.irrPct ?? '—'}%`,
+        bm ? `Нормативы:\n${bm}` : '',
+        lessons ? `Уроки реализации:\n${lessons}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
       source: pp.sourceFileName,
+      docId: pp.sourceDocId,
+      pastProjectId: pp.id,
     });
   });
 
   return {
     searchResult: {
       query,
+      effectiveAsOfDate,
       ragMatches: topChunks.map((m) => ({
         chunkId: m.chunk.id,
+        docId: m.chunk.docId,
         docName: m.chunk.docName,
         category: m.chunk.category,
         sectionTitle: m.chunk.sectionTitle,
         text: m.chunk.text,
         score: Math.round(Math.min(0.99, m.score) * 100),
         matchMode: m.matchMode,
+        version: m.doc?.version,
+        status: m.doc?.status,
+        effectiveFrom: m.doc?.effectiveFrom,
+        effectiveTo: m.doc?.effectiveTo,
       })),
       matchedEntities,
       matchedRelations,

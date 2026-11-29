@@ -15,9 +15,10 @@ export async function runAuditAgent(req: AgentAuditRequest): Promise<AgentAuditR
   const ai = getGeminiClient();
 
   const knowledge = await retrieveHybridKnowledge(
-    `Аудит ФЭМ ${project.name} ${project.industry} налог индексация ТОиР страхование CAPEX OPEX`,
+    `Аудит ФЭМ ${project.name} ${project.industry} налог индексация WACC тариф ТОиР страхование CAPEX OPEX`,
     project,
-    5
+    5,
+    { asOfDate: req.asOfDate }
   );
 
   const summary = {
@@ -53,7 +54,7 @@ export async function runAuditAgent(req: AgentAuditRequest): Promise<AgentAuditR
 Ищи логические и методологические пробелы в модели, сверяясь с корпоративной онтологией, регламентами ФЭМ, письмами и бенчмарками прошлых Excel-проектов:
 - двойная индексация затрат на инфляцию;
 - забытые обязательные статьи OPEX (ТОиР, страхование, газоочистка, логистика);
-- несоответствие налоговых ставок/WACC действующим письмам и регламентам;
+- несоответствие налоговых ставок, тарифов и WACC письмам и регламентам, действующим на дату расчёта модели (указывай редакцию и период действия документа);
 - отклонения от удельных норм и бенчмарков прошлых проектов.
 Для каждого замечания укажи knowledgeSource (название документа/правила онтологии или прошлого проекта, если опирался на него) и готовый запрос (suggestedPrompt) для Агента-методолога, чтобы исправить проблему в один клик. Пиши кратко и предметно на чистом русском языке без латинских имен переменных (не пиши inflationFactor, revenue и т.п. в тексте).`,
       responseMimeType: 'application/json',

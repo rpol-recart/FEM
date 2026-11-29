@@ -14,7 +14,9 @@ export async function runChatAgent(req: AgentChatRequest): Promise<AgentChatResp
   const computed = computeFinancialModel(project, activeScenarioId);
   const ai = getGeminiClient();
 
-  const knowledge = await retrieveHybridKnowledge(message, project, 5);
+  const knowledge = await retrieveHybridKnowledge(message, project, 5, {
+    asOfDate: req.asOfDate,
+  });
 
   const modelSnapshot = {
     projectName: project.name,
@@ -70,7 +72,7 @@ export async function runChatAgent(req: AgentChatRequest): Promise<AgentChatResp
 
 ВАЖНО:
 1. Ты НЕ считаешь итоговые таблицы вручную — ты предлагаешь структурированные правки (proposedChanges), которые детерминированное ядро пересчитает мгновенно и покажет финансисту в режиме Diff для подтверждения.
-2. ОБЯЗАТЕЛЬНО опирайся на переданный ниже блок корпоративных знаний (Онтология взаимосвязей, фрагменты методичек/писем из RAG, бенчмарки и формулы прошлых Excel-проектов). Если применяешь правило из регламента, письма или бенчмарк прошлого проекта — кратко сошлись на источник в ответе.
+2. ОБЯЗАТЕЛЬНО опирайся на переданный ниже блок корпоративных знаний (Онтология взаимосвязей, фрагменты методичек/писем из RAG, бенчмарки и формулы прошлых Excel-проектов). Блок знаний уже отфильтрован по периоду/дате расчёта (например, ставки 2025 г. vs 2026 г.). Строго используй ставки и тарифы именно из переданной актуальной редакции и указывай в ответе название документа, версию и период действия.
 3. Доступные переменные в DSL-формулах выручки и OPEX (движок поддерживает ЛЮБЫЕ кастомные ID параметров из слоя 1):
    - Встроенные: volume (суммарный физ. объем из volumeFormula потоков выручки), revenue (выручка без НДС, млн ₽), rampUp (загрузка, %), inflationFactor (индекс инфляции), q (индекс квартала 0..7).
    - Текущие параметры проекта (ID): ${project.parameters.map((p) => p.id).join(', ')}.

@@ -9,8 +9,10 @@ import {
   deleteOntologyRelation,
   getPublicKnowledgeView,
   ingestKnowledgeDocument,
+  reconcileStoreTimelines,
   refineExcelProjectDraft,
   retrieveHybridKnowledge,
+  updateKnowledgeDocumentMetadata,
 } from '../knowledge/knowledgeEngine';
 import { DEMO_KNOWLEDGE_TEMPLATES } from '../knowledge/knowledgeSeed';
 import {
@@ -21,6 +23,7 @@ import {
   validateExcelRefineRequest,
   validateKnowledgeIngestRequest,
   validateKnowledgeQueryRequest,
+  validateUpdateKnowledgeDocumentRequest,
 } from '../validation/requestValidators';
 
 export function createKnowledgeRouter(): Router {
@@ -57,6 +60,20 @@ export function createKnowledgeRouter(): Router {
     }
   });
 
+  router.post('/knowledge/reconcile', (_req, res) => {
+    try {
+      const summary = reconcileStoreTimelines();
+      res.json({
+        summary,
+        store: getPublicKnowledgeView(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка пересчёта сроков действия',
+      });
+    }
+  });
+
   router.post('/knowledge/query', async (req, res) => {
     try {
       const parsed = validateKnowledgeQueryRequest(req.body);
@@ -67,7 +84,11 @@ export function createKnowledgeRouter(): Router {
       const retrieved = await retrieveHybridKnowledge(
         parsed.data.query,
         parsed.data.project,
-        6
+        6,
+        {
+          asOfDate: parsed.data.asOfDate,
+          includeArchived: parsed.data.includeArchived,
+        }
       );
       res.json(retrieved.searchResult);
     } catch (err) {
@@ -104,6 +125,26 @@ export function createKnowledgeRouter(): Router {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Ошибка добавления связи',
+      });
+    }
+  });
+
+  router.patch('/knowledge/document/:id', (req, res) => {
+    try {
+      const parsed = validateUpdateKnowledgeDocumentRequest(req.body);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const updated = updateKnowledgeDocumentMetadata(req.params.id, parsed.data);
+      if (!updated) {
+        res.status(404).json({ error: 'Документ не найден в базе знаний.' });
+        return;
+      }
+      res.json({ document: updated, store: getPublicKnowledgeView() });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка обновления метаданных документа',
       });
     }
   });

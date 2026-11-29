@@ -1110,6 +1110,12 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                                 >
                                   {item.name}
                                 </span>
+                                <span
+                                  title="Ставка НДС для расчёта денежного потока и возмещения НДС в Слое 3 (суммы в Слое 2 указаны без НДС)"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 whitespace-nowrap shrink-0"
+                                >
+                                  {item.vatRate > 0 ? `НДС ${item.vatRate}%` : 'без НДС'}
+                                </span>
                                 {item.origin === 'ai_proposed' && !rowDiff && (
                                   <button
                                     type="button"
@@ -1156,7 +1162,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                             </div>
                           </td>
                           <td className="px-2 text-slate-500 border-r border-slate-200 whitespace-nowrap">
-                            НДС {item.vatRate}%
+                            млн ₽
                           </td>
                           {vals.map((val, qIdx) => {
                             const oldVal = oldVals[qIdx] ?? 0;
@@ -1398,6 +1404,12 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                                 <span className="text-[10px] font-mono text-emerald-700 shrink-0">
                                   fx
                                 </span>
+                                <span
+                                  title="Ставка НДС для расчёта денежного потока и возмещения НДС в Слое 3 (суммы в Слое 2 указаны без НДС)"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 whitespace-nowrap shrink-0"
+                                >
+                                  {item.vatRate > 0 ? `НДС ${item.vatRate}%` : 'без НДС'}
+                                </span>
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 {item.sourceRef && (
@@ -1434,7 +1446,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                             </div>
                           </td>
                           <td className="px-2 text-slate-500 border-r border-slate-200 whitespace-nowrap">
-                            НДС {item.vatRate}%
+                            млн ₽
                           </td>
                           {vals.map((val, qIdx) => {
                             const oldVal = oldVals[qIdx] ?? 0;

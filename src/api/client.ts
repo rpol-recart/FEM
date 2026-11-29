@@ -26,6 +26,9 @@ import type {
   KnowledgeOverviewResponse,
   KnowledgeQueryApiResponse,
   KnowledgeQueryRequest,
+  ReconcileKnowledgeTimelinesResponse,
+  UpdateKnowledgeDocumentRequest,
+  UpdateKnowledgeDocumentResponse,
 } from '../../shared/contracts/api';
 
 const API_BASE = '/api';
@@ -138,6 +141,13 @@ export const apiClient = {
         'Ошибка индексации документа'
       ),
 
+    reconcileTimelines: () =>
+      requestJson<ReconcileKnowledgeTimelinesResponse>(
+        '/knowledge/reconcile',
+        { method: 'POST' },
+        'Ошибка пересчёта сроков действия'
+      ),
+
     query: (payload: KnowledgeQueryRequest) =>
       requestJson<KnowledgeQueryApiResponse>(
         '/knowledge/query',
@@ -166,6 +176,16 @@ export const apiClient = {
           body: JSON.stringify(payload),
         },
         'Не удалось добавить связь в онтологию'
+      ),
+
+    updateDocument: (docId: string, payload: UpdateKnowledgeDocumentRequest) =>
+      requestJson<UpdateKnowledgeDocumentResponse>(
+        `/knowledge/document/${encodeURIComponent(docId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        },
+        'Ошибка обновления метаданных документа'
       ),
 
     deleteDocument: (docId: string) =>

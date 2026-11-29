@@ -12,14 +12,17 @@ import type {
   ExportXlsxRequest,
   KnowledgeIngestRequest,
   KnowledgeQueryRequest,
+  UpdateKnowledgeDocumentRequest,
 } from '../../shared/contracts/api';
 import type {
   ExcelReviewDraft,
   KnowledgeDocCategory,
+  KnowledgeDocStatus,
   OntologyEntityKind,
   OntologyRelationType,
 } from '../../shared/contracts/knowledge';
 import type { FinancialProject, ProposedChange } from '../../shared/contracts/model';
+import { normalizeAsOfDate, normalizeExactIsoDate } from '../knowledge/temporal';
 
 export type ValidationResult<T> =
   | { ok: true; data: T }
@@ -30,6 +33,12 @@ const VALID_DOC_CATEGORIES: ReadonlySet<KnowledgeDocCategory> = new Set([
   'letter',
   'past_excel_project',
   'benchmark',
+]);
+
+const VALID_DOC_STATUSES: ReadonlySet<KnowledgeDocStatus> = new Set([
+  'active',
+  'superseded',
+  'archived',
 ]);
 
 const VALID_ENTITY_KINDS: ReadonlySet<OntologyEntityKind> = new Set([
@@ -153,6 +162,7 @@ export function validateAgentChatRequest(body: unknown): ValidationResult<AgentC
       project: body.project,
       activeScenarioId: isNonEmptyString(body.activeScenarioId) ? body.activeScenarioId : 'base',
       history,
+      asOfDate: isNonEmptyString(body.asOfDate) ? (normalizeAsOfDate(body.asOfDate) ?? undefined) : undefined,
     },
   };
 }
@@ -187,6 +197,7 @@ export function validateAgentAuditRequest(body: unknown): ValidationResult<Agent
     data: {
       project: body.project,
       activeScenarioId: isNonEmptyString(body.activeScenarioId) ? body.activeScenarioId : 'base',
+      asOfDate: isNonEmptyString(body.asOfDate) ? (normalizeAsOfDate(body.asOfDate) ?? undefined) : undefined,
     },
   };
 }
@@ -204,6 +215,25 @@ export function validateKnowledgeIngestRequest(
   const rawCat = body.category as KnowledgeDocCategory | undefined;
   const category: KnowledgeDocCategory =
     rawCat && VALID_DOC_CATEGORIES.has(rawCat) ? rawCat : 'methodology';
+
+  const effectiveFrom = isNonEmptyString(body.effectiveFrom)
+    ? normalizeExactIsoDate(body.effectiveFrom)
+    : null;
+  if (isNonEmptyString(body.effectiveFrom) && !effectiveFrom) {
+    return { ok: false, error: 'Некорректная дата начала действия (ожидается ГГГГ-ММ-ДД).' };
+  }
+
+  const effectiveTo = isNonEmptyString(body.effectiveTo)
+    ? normalizeExactIsoDate(body.effectiveTo)
+    : null;
+  if (isNonEmptyString(body.effectiveTo) && !effectiveTo) {
+    return { ok: false, error: 'Некорректная дата окончания действия (ожидается ГГГГ-ММ-ДД).' };
+  }
+
+  if (effectiveFrom && effectiveTo && effectiveTo < effectiveFrom) {
+    return { ok: false, error: 'Дата окончания действия не может быть раньше даты начала.' };
+  }
+
   return {
     ok: true,
     data: {
@@ -213,6 +243,12 @@ export function validateKnowledgeIngestRequest(
       mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
       base64Data: typeof body.base64Data === 'string' ? body.base64Data : undefined,
       textContent: typeof body.textContent === 'string' ? body.textContent : undefined,
+      version: isNonEmptyString(body.version) ? body.version.trim() : undefined,
+      effectiveFrom: effectiveFrom ?? undefined,
+      effectiveTo: body.effectiveTo === null ? null : (effectiveTo ?? undefined),
+      supersedesDocId: isNonEmptyString(body.supersedesDocId)
+        ? body.supersedesDocId.trim()
+        : undefined,
     },
   };
 }
@@ -221,13 +257,89 @@ export function validateKnowledgeQueryRequest(body: unknown): ValidationResult<K
   if (!isPlainObject(body) || !isNonEmptyString(body.query)) {
     return { ok: false, error: 'Введите поисковый запрос.' };
   }
+  const asOfDate = isNonEmptyString(body.asOfDate) ? normalizeAsOfDate(body.asOfDate) : null;
+  if (isNonEmptyString(body.asOfDate) && !asOfDate) {
+    return { ok: false, error: 'Некорректный формат даты расчёта (укажите год ГГГГ или ГГГГ-ММ-ДД).' };
+  }
   return {
     ok: true,
     data: {
       query: body.query.trim(),
       project: isValidProject(body.project) ? body.project : undefined,
+      asOfDate: asOfDate ?? undefined,
+      includeArchived: Boolean(body.includeArchived),
     },
   };
+}
+
+export function validateUpdateKnowledgeDocumentRequest(
+  body: unknown
+): ValidationResult<UpdateKnowledgeDocumentRequest> {
+  if (!isPlainObject(body)) {
+    return { ok: false, error: 'Передайте поля для обновления документа.' };
+  }
+
+  const result: UpdateKnowledgeDocumentRequest = {};
+
+  if (body.status !== undefined) {
+    if (typeof body.status !== 'string' || !VALID_DOC_STATUSES.has(body.status as KnowledgeDocStatus)) {
+      return { ok: false, error: 'Статус документа должен быть active, superseded или archived.' };
+    }
+    result.status = body.status as KnowledgeDocStatus;
+  }
+
+  if (body.version !== undefined) {
+    if (typeof body.version !== 'string') {
+      return { ok: false, error: 'Версия документа должна быть строкой.' };
+    }
+    result.version = body.version.trim();
+  }
+
+  if (body.effectiveFrom !== undefined) {
+    if (body.effectiveFrom === null || body.effectiveFrom === '') {
+      result.effectiveFrom = null;
+    } else if (typeof body.effectiveFrom === 'string') {
+      const normalized = normalizeExactIsoDate(body.effectiveFrom);
+      if (!normalized) {
+        return { ok: false, error: 'Некорректная дата начала действия (ожидается ГГГГ-ММ-ДД).' };
+      }
+      result.effectiveFrom = normalized;
+    } else {
+      return { ok: false, error: 'Некорректная дата начала действия.' };
+    }
+  }
+
+  if (body.effectiveTo !== undefined) {
+    if (body.effectiveTo === null || body.effectiveTo === '') {
+      result.effectiveTo = null;
+    } else if (typeof body.effectiveTo === 'string') {
+      const normalized = normalizeExactIsoDate(body.effectiveTo);
+      if (!normalized) {
+        return { ok: false, error: 'Некорректная дата окончания действия (ожидается ГГГГ-ММ-ДД).' };
+      }
+      result.effectiveTo = normalized;
+    } else {
+      return { ok: false, error: 'Некорректная дата окончания действия.' };
+    }
+  }
+
+  if (
+    typeof result.effectiveFrom === 'string' &&
+    typeof result.effectiveTo === 'string' &&
+    result.effectiveTo < result.effectiveFrom
+  ) {
+    return { ok: false, error: 'Дата окончания действия не может быть раньше даты начала.' };
+  }
+
+  if (body.supersedesDocId !== undefined) {
+    if (body.supersedesDocId === null || body.supersedesDocId === '') {
+      result.supersedesDocId = null;
+    } else if (typeof body.supersedesDocId === 'string') {
+      result.supersedesDocId = body.supersedesDocId.trim();
+    }
+  }
+
+  return { ok: true, data: result };
 }
 
 export function validateCreateEntityRequest(

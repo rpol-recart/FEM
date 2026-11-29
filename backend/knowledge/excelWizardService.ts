@@ -676,6 +676,11 @@ export async function commitExcelProjectDraft(draft: ExcelReviewDraft): Promise<
     createdAt: new Date().toISOString().slice(0, 10),
   };
 
+  const projectYear =
+    Number.isFinite(draft.pastProject.year) && draft.pastProject.year >= 2000
+      ? draft.pastProject.year
+      : new Date().getFullYear();
+
   const document: KnowledgeDocument = {
     id: docId,
     name: draft.fileName,
@@ -683,6 +688,10 @@ export async function commitExcelProjectDraft(draft: ExcelReviewDraft): Promise<
     fileType: draft.fileName.toLowerCase().endsWith('.csv') ? 'csv' : 'xlsx',
     industry: draft.industry,
     uploadedAt: nowStr,
+    status: 'active',
+    version: `Факт ${projectYear}`,
+    effectiveFrom: `${projectYear}-01-01`,
+    effectiveTo: null,
     summary: draft.summary,
     chunkCount: newChunks.length,
     extractedEntitiesCount: addedEntitiesCount,

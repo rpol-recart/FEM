@@ -8,7 +8,9 @@ import {
   RotateCcw,
   Table2,
 } from 'lucide-react';
+import type { KnowledgeCitation } from '../shared/contracts/knowledge';
 import type { SelectedCellInfo, SourceReference } from '../shared/contracts/model';
+import type { KnowledgeFocusTarget } from './features/knowledge/constants';
 import { DashboardScenariosView } from './components/DashboardScenariosView';
 import { DriverGraphView } from './components/DriverGraphView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -51,6 +53,7 @@ export default function App() {
   } | null>(null);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [knowledgeFocus, setKnowledgeFocus] = useState<KnowledgeFocusTarget | null>(null);
 
   const handleResetSelection = useCallback(() => {
     setSelectedCell(null);
@@ -78,6 +81,20 @@ export default function App() {
     },
     []
   );
+
+  const handleOpenKnowledgeCitation = useCallback((cit: KnowledgeCitation) => {
+    setCenterView('knowledge');
+    setKnowledgeFocus({
+      kind: cit.kind,
+      docId: cit.docId,
+      chunkId: cit.chunkId,
+      entityId: cit.entityId,
+      pastProjectId: cit.pastProjectId,
+      source: cit.source,
+      title: cit.title,
+      seq: Date.now(),
+    });
+  }, []);
 
   // Domain workspace state & backend actions
   const workspace = useProjectWorkspace({
@@ -341,6 +358,7 @@ export default function App() {
             {centerView === 'knowledge' && (
               <KnowledgeBaseView
                 project={workspace.activeProject}
+                focusedTarget={knowledgeFocus}
                 onAskAgentWithPrompt={(prompt) => {
                   setRightPanelOpen(true);
                   setRightTab('chat');
@@ -385,6 +403,7 @@ export default function App() {
               onOpenUploadModal={() => handleOpenIngestModal(null)}
               onApproveAiOrigin={workspace.handleApproveAiOrigin}
               onOpenKnowledgeBase={() => setCenterView('knowledge')}
+              onOpenKnowledgeCitation={handleOpenKnowledgeCitation}
             />
           </ErrorBoundary>
         )}

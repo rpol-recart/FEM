@@ -19,5 +19,7 @@ export {
   deleteOntologyRelation,
   getPublicKnowledgeView,
   loadKnowledgeStore,
+  reconcileStoreTimelines,
   saveKnowledgeStore,
+  updateKnowledgeDocumentMetadata,
 } from './store';

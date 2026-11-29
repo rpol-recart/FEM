@@ -1,3 +1,5 @@
+import type { KnowledgeCitation } from './knowledge';
+
 export const PERIODS = [
   '2026 Q1',
   '2026 Q2',
@@ -286,13 +288,7 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   proposalIds?: string[];
-  knowledgeCitations?: Array<{
-    kind: 'rag' | 'ontology' | 'past_project';
-    title: string;
-    detail: string;
-    source: string;
-    score?: number;
-  }>;
+  knowledgeCitations?: KnowledgeCitation[];
   error?: boolean;
 }
 

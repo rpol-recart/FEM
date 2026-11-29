@@ -13,6 +13,7 @@ import {
   Database,
   Network,
 } from 'lucide-react';
+import type { KnowledgeCitation } from '../../shared/contracts/knowledge';
 import {
   AgentRole,
   AuditFinding,
@@ -35,6 +36,7 @@ import {
 } from './FormulaDisplay';
 import { AuditTab } from '../features/copilot/AuditTab';
 import { InspectorTab } from '../features/copilot/InspectorTab';
+import { formatValidityPeriodRu } from '../features/knowledge/constants';
 
 export type RightPanelTab = 'chat' | 'audit' | 'inspector';
 
@@ -66,6 +68,7 @@ interface RightCopilotPanelProps {
   onOpenUploadModal: () => void;
   onApproveAiOrigin: (section: 'parameters' | 'capex' | 'opex', id: string) => void;
   onOpenKnowledgeBase?: () => void;
+  onOpenKnowledgeCitation?: (citation: KnowledgeCitation) => void;
 }
 
 const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
@@ -111,10 +114,12 @@ export const RightCopilotPanel: React.FC<RightCopilotPanelProps> = ({
   onOpenUploadModal,
   onApproveAiOrigin,
   onOpenKnowledgeBase,
+  onOpenKnowledgeCitation,
 }) => {
   const [input, setInput] = useState('');
   const [collapsedDiffs, setCollapsedDiffs] = useState<Record<string, boolean>>({});
   const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
+  const [expandedCitationItems, setExpandedCitationItems] = useState<Record<string, boolean>>({});
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const docViewerRef = useRef<HTMLDivElement>(null);
 
@@ -706,38 +711,107 @@ export const RightCopilotPanel: React.FC<RightCopilotPanelProps> = ({
                         </button>
                         {citationsOpen && (
                           <div className="mt-1.5 space-y-1.5">
-                            {citations.map((cit, idx) => (
-                              <div
-                                key={idx}
-                                className="p-2 bg-slate-50 border border-slate-200/80 rounded text-[11px] space-y-0.5"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="inline-flex items-center gap-1 font-semibold text-slate-800 truncate">
-                                    {cit.kind === 'ontology' ? (
-                                      <Network className="w-3 h-3 text-violet-600 shrink-0" />
-                                    ) : cit.kind === 'past_project' ? (
-                                      <Database className="w-3 h-3 text-emerald-700 shrink-0" />
-                                    ) : (
-                                      <FileText className="w-3 h-3 text-blue-600 shrink-0" />
-                                    )}
-                                    <span className="truncate">{cit.title}</span>
-                                  </span>
-                                  {typeof cit.score === 'number' && (
-                                    <span className="font-mono text-[10px] text-slate-400 shrink-0">
-                                      {cit.score}%
+                            {citations.map((cit, idx) => {
+                              const itemKey = `${msg.id}_${idx}`;
+                              const isItemExpanded = Boolean(expandedCitationItems[itemKey]);
+                              const hasMoreText = Boolean(
+                                cit.fullText && cit.fullText.length > cit.detail.length
+                              );
+                              return (
+                                <div
+                                  key={idx}
+                                  className="p-2 bg-slate-50 hover:bg-blue-50/40 border border-slate-200/80 hover:border-blue-200 rounded text-[11px] space-y-1 transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (hasMoreText) {
+                                        setExpandedCitationItems((prev) => ({
+                                          ...prev,
+                                          [itemKey]: !prev[itemKey],
+                                        }));
+                                      } else if (onOpenKnowledgeCitation) {
+                                        onOpenKnowledgeCitation(cit);
+                                      } else if (onOpenKnowledgeBase) {
+                                        onOpenKnowledgeBase();
+                                      }
+                                    }}
+                                    className="w-full text-left space-y-0.5 cursor-pointer"
+                                    title={
+                                      hasMoreText
+                                        ? isItemExpanded
+                                          ? 'Свернуть текст'
+                                          : 'Развернуть полный текст раздела'
+                                        : 'Открыть источник в базе знаний'
+                                    }
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="inline-flex items-center gap-1 font-semibold text-slate-800 truncate">
+                                        {cit.kind === 'ontology' ? (
+                                          <Network className="w-3 h-3 text-violet-600 shrink-0" />
+                                        ) : cit.kind === 'past_project' ? (
+                                          <Database className="w-3 h-3 text-emerald-700 shrink-0" />
+                                        ) : (
+                                          <FileText className="w-3 h-3 text-blue-600 shrink-0" />
+                                        )}
+                                        <span className="truncate">{cit.title}</span>
+                                      </span>
+                                      {typeof cit.score === 'number' && (
+                                        <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                                          {cit.score}%
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-slate-700 leading-snug whitespace-pre-wrap">
+                                      {isItemExpanded && cit.fullText ? cit.fullText : cit.detail}
+                                    </div>
+                                  </button>
+                                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px]">
+                                    <span className="text-slate-400 truncate">
+                                      {cit.kind === 'ontology'
+                                        ? 'Онтология'
+                                        : cit.kind === 'past_project'
+                                          ? 'Прошлый Excel-проект'
+                                          : 'RAG'} · {cit.source}
+                                      {cit.version ? ` (${cit.version})` : ''}
+                                      {(cit.effectiveFrom || cit.effectiveTo)
+                                        ? ` · ${formatValidityPeriodRu(cit.effectiveFrom, cit.effectiveTo)}`
+                                        : ''}
                                     </span>
-                                  )}
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      {hasMoreText && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedCitationItems((prev) => ({
+                                              ...prev,
+                                              [itemKey]: !prev[itemKey],
+                                            }))
+                                          }
+                                          className="font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                                        >
+                                          {isItemExpanded ? 'Свернуть' : 'Читать полностью'}
+                                        </button>
+                                      )}
+                                      {(onOpenKnowledgeCitation || onOpenKnowledgeBase) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onOpenKnowledgeCitation
+                                              ? onOpenKnowledgeCitation(cit)
+                                              : onOpenKnowledgeBase?.()
+                                          }
+                                          className="inline-flex items-center gap-0.5 font-semibold text-blue-700 hover:text-blue-900 cursor-pointer"
+                                        >
+                                          <span>Открыть документ</span>
+                                          <ArrowRight className="w-2.5 h-2.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
                                 </div>
-                                <div className="text-slate-600 leading-snug">{cit.detail}</div>
-                                <div className="text-[10px] text-slate-400 truncate">
-                                  {cit.kind === 'ontology'
-                                    ? 'Онтология'
-                                    : cit.kind === 'past_project'
-                                      ? 'Прошлый Excel-проект'
-                                      : 'RAG'} · {cit.source}
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                             {onOpenKnowledgeBase && (
                               <button
                                 type="button"

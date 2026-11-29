@@ -4,6 +4,8 @@ export type KnowledgeDocCategory =
   | 'past_excel_project'
   | 'benchmark';
 
+export type KnowledgeDocStatus = 'active' | 'superseded' | 'archived';
+
 export type OntologyEntityKind =
   | 'equipment'
   | 'process'
@@ -32,6 +34,14 @@ export interface OntologyEntity {
   description: string;
   sourceDocId?: string;
   sourceDocName?: string;
+  /** Canonical key linking temporal versions of the same norm/parameter (e.g. wacc_base, elec_tariff_vn) */
+  parameterKey?: string;
+  /** Optional ISO date YYYY-MM-DD when this rule/benchmark takes effect */
+  effectiveFrom?: string;
+  /** Optional ISO date YYYY-MM-DD when this rule/benchmark expires (null = open-ended until superseded) */
+  effectiveTo?: string | null;
+  /** True only when an explicit fixed expiration date was stated in text or pinned by user */
+  effectiveToLocked?: boolean;
 }
 
 export interface OntologyRelation {
@@ -43,6 +53,8 @@ export interface OntologyRelation {
   formulaHint?: string;
   sourceDocId?: string;
   sourceDocName?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
 }
 
 export interface KnowledgeChunk {
@@ -67,8 +79,43 @@ export interface KnowledgeDocument {
   chunkCount: number;
   extractedEntitiesCount: number;
   extractedRelationsCount: number;
+  /** Lifecycle status: active (current), superseded (replaced by newer version, valid in its historical window), archived (hidden by default) */
+  status: KnowledgeDocStatus;
+  /** Edition / version label, e.g. "v4.2", "Ред. 2025" */
+  version?: string;
+  /** Canonical series/lineage identifier linking editions of the same document (e.g. reglament_fem_investkomiteta) */
+  documentFamily?: string;
+  /** Inclusive ISO start date (YYYY-MM-DD) when the document's rates/rules apply */
+  effectiveFrom?: string;
+  /** Inclusive ISO end date (YYYY-MM-DD) when the document stops applying; null means open-ended until a newer edition arrives */
+  effectiveTo?: string | null;
+  /** True only when a fixed end date was explicitly stated in the document or pinned manually */
+  effectiveToLocked?: boolean;
+  /** Older document ID replaced by this edition */
+  supersedesDocId?: string;
+  /** Newer document ID that replaced this edition */
+  supersededByDocId?: string;
+  /** Explanation when predecessor was linked automatically */
+  autoSupersededReason?: string;
   sheets?: string[];
   previewChunks?: Array<{ id: string; sectionTitle: string; text: string }>;
+}
+
+export interface TimelineReconcileSummary {
+  closedDocsCount: number;
+  reactivatedDocsCount: number;
+  closedEntitiesCount: number;
+  reopenedEntitiesCount: number;
+  parameterTimelinesCount: number;
+}
+
+export interface KnowledgeConflictNotice {
+  entityId: string;
+  entityName: string;
+  field: 'typicalRange' | 'dslFormulaTemplate' | 'description';
+  previousValue: string;
+  newValue: string;
+  previousSourceDoc?: string;
 }
 
 export interface PastProjectBenchmark {
@@ -109,8 +156,17 @@ export interface KnowledgeCitation {
   kind: 'rag' | 'ontology' | 'past_project';
   title: string;
   detail: string;
+  fullText?: string;
   source: string;
   score?: number;
+  docId?: string;
+  chunkId?: string;
+  entityId?: string;
+  pastProjectId?: string;
+  version?: string;
+  status?: KnowledgeDocStatus;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
 }
 
 export interface KnowledgeStorePublicView {
@@ -120,6 +176,8 @@ export interface KnowledgeStorePublicView {
   pastProjects: PastProjectRecord[];
   stats: {
     documentsCount: number;
+    activeDocumentsCount?: number;
+    historicalDocumentsCount?: number;
     chunksCount: number;
     embeddedChunksCount: number;
     entitiesCount: number;
@@ -130,14 +188,21 @@ export interface KnowledgeStorePublicView {
 
 export interface KnowledgeQueryResponse {
   query: string;
+  /** Effective calculation date (YYYY-MM-DD) used for temporal filtering */
+  effectiveAsOfDate?: string;
   ragMatches: Array<{
     chunkId: string;
+    docId?: string;
     docName: string;
     category: KnowledgeDocCategory;
     sectionTitle: string;
     text: string;
     score: number;
     matchMode: 'hybrid' | 'lexical';
+    version?: string;
+    status?: KnowledgeDocStatus;
+    effectiveFrom?: string;
+    effectiveTo?: string | null;
   }>;
   matchedEntities: OntologyEntity[];
   matchedRelations: Array<
@@ -196,4 +261,8 @@ export interface DemoKnowledgeUploadTemplate {
   industry: string;
   description: string;
   textContent: string;
+  version?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
+  supersedesDocId?: string;
 }
