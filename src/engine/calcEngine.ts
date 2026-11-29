@@ -150,13 +150,37 @@ export function applyProposedChangesToProject(
         if (ch.sourceRef) param.sourceRef = ch.sourceRef;
       }
     } else if (ch.type === 'add_parameter' && ch.newParameter) {
-      const exists = clone.parameters.find((p) => p.id === ch.newParameter!.id);
-      if (!exists) {
+      const existing = clone.parameters.find((p) => p.id === ch.newParameter!.id);
+      if (existing) {
+        existing.value = ch.newValue !== undefined ? ch.newValue : ch.newParameter.value;
+        existing.name = ch.newParameter.name || existing.name;
+        existing.unit = ch.newParameter.unit || existing.unit;
+        existing.origin = ch.status === 'pending' ? 'ai_proposed' : 'input';
+        if (ch.sourceRef) existing.sourceRef = ch.sourceRef;
+      } else {
         clone.parameters.push({
           ...ch.newParameter,
+          value: ch.newValue !== undefined ? ch.newValue : ch.newParameter.value,
           origin: ch.status === 'pending' ? 'ai_proposed' : 'input',
           sourceRef: ch.sourceRef ?? ch.newParameter.sourceRef,
         });
+      }
+    } else if (ch.type === 'add_revenue' && ch.newRevenueItem) {
+      if (!clone.revenueStreams) clone.revenueStreams = [];
+      const exists = clone.revenueStreams.some((r) => r.id === ch.newRevenueItem!.id);
+      if (!exists) {
+        clone.revenueStreams.push({
+          ...ch.newRevenueItem,
+          origin: ch.status === 'pending' ? 'ai_proposed' : 'link',
+          sourceRef: ch.sourceRef ?? ch.newRevenueItem.sourceRef,
+        });
+      }
+    } else if (ch.type === 'update_revenue_formula' && ch.targetId && ch.newFormula) {
+      const rev = (clone.revenueStreams ?? []).find((r) => r.id === ch.targetId);
+      if (rev) {
+        rev.formula = ch.newFormula;
+        rev.origin = ch.status === 'pending' ? 'ai_proposed' : 'link';
+        if (ch.sourceRef) rev.sourceRef = ch.sourceRef;
       }
     } else if (ch.type === 'update_capex_schedule' && ch.targetId && Array.isArray(ch.newValue)) {
       const item = clone.capex.find((c) => c.id === ch.targetId);
@@ -251,17 +275,18 @@ export function computeFinancialModel(
   const capexDelay = scenario?.capexDelayQuarters ?? 0;
   const revMult = (scenario?.revenueMultiplier ?? 1) * (extraOverrides?.revenueMultiplier ?? 1);
 
-  // Macro & production parameters
-  const linesCount = getScalarParam(project, overrides, 'lines_count', 3);
-  const capacityPerLine = getScalarParam(project, overrides, 'capacity_per_line', 45);
-  const unitPrice = getScalarParam(project, overrides, 'unit_price', 1150);
+  // Macro parameters
   const discountRateAnnual = getScalarParam(project, overrides, 'discount_rate', 18);
   const vatRate = getScalarParam(project, overrides, 'vat_rate', 20);
   const profitTaxRate = getScalarParam(project, overrides, 'profit_tax_rate', 25);
   const inflationRate = getScalarParam(project, overrides, 'inflation_rate', 7);
 
-  let rampUp = getQuarterlyParam(project, overrides, 'ramp_up', 0);
-  if (capexDelay > 0) {
+  // Locate optional ramp_up quarterly schedule (or default 100% if a custom project doesn't define one)
+  const hasRampUpParam = project.parameters.some((p) => p.id === 'ramp_up');
+  let rampUp = hasRampUpParam
+    ? getQuarterlyParam(project, overrides, 'ramp_up', 0)
+    : Array(Q_COUNT).fill(100);
+  if (capexDelay > 0 && hasRampUpParam) {
     rampUp = shiftSchedule(rampUp, capexDelay);
   }
 
@@ -270,17 +295,75 @@ export function computeFinancialModel(
     return Math.pow(1 + inflationRate / 100, yearIndex);
   });
 
-  // Volume (тыс. ед.) & Revenue (млн ₽)
-  const volume = Array.from({ length: Q_COUNT }, (_, q) => {
-    return linesCount * capacityPerLine * (rampUp[q] / 100);
-  });
+  // Helper to build dynamic parameter scope for quarter q (works for ANY custom project parameters)
+  const buildParamScope = (q: number): Record<string, number> => {
+    const scope: Record<string, number> = {
+      q,
+      rampUp: rampUp[q],
+      inflationFactor: inflationFactor[q],
+    };
+    for (const p of project.parameters) {
+      const ov = overrides[p.id];
+      let raw = ov !== undefined ? ov : p.value;
+      if (Array.isArray(raw)) {
+        const shifted =
+          capexDelay > 0 && (p.id === 'ramp_up' || /ramp|load|util|osvoen/i.test(p.id))
+            ? shiftSchedule(raw, capexDelay)
+            : raw;
+        scope[p.id] = shifted[q] ?? shifted[shifted.length - 1] ?? 0;
+      } else {
+        scope[p.id] = raw;
+      }
+    }
+    return scope;
+  };
 
-  const revenueExclVat = Array.from({ length: Q_COUNT }, (_, q) => {
-    // volume (тыс. ед.) * unitPrice (руб./ед.) / 1000 => млн руб.
-    return ((volume[q] * unitPrice) / 1000) * inflationFactor[q] * revMult;
-  });
+  // Volume & Revenue (Dynamic formula-driven RevenueStreams OR legacy fallback)
+  const volume = Array(Q_COUNT).fill(0);
+  const volumeByStream: Record<string, number[]> = {};
+  const revenueByStream: Record<string, number[]> = {};
+  const revenueExclVat = Array(Q_COUNT).fill(0);
+  const revenueInclVat = Array(Q_COUNT).fill(0);
+  const revenueOutputVat = Array(Q_COUNT).fill(0);
 
-  const revenueInclVat = revenueExclVat.map((r) => r * (1 + vatRate / 100));
+  const streams = project.revenueStreams ?? [];
+  if (streams.length > 0) {
+    for (const stream of streams) {
+      const sVol = Array(Q_COUNT).fill(0);
+      const sRev = Array(Q_COUNT).fill(0);
+      for (let q = 0; q < Q_COUNT; q++) {
+        const scope = buildParamScope(q);
+        const vq = stream.volumeFormula
+          ? Math.max(0, evaluateSafeFormula(stream.volumeFormula, scope))
+          : 0;
+        sVol[q] = vq;
+        scope.volume = vq;
+        scope.streamVolume = vq;
+        const rq = Math.max(0, evaluateSafeFormula(stream.formula, scope)) * revMult;
+        sRev[q] = rq;
+
+        volume[q] += vq;
+        revenueExclVat[q] += rq;
+        const outVat = rq * ((stream.vatRate ?? vatRate) / 100);
+        revenueOutputVat[q] += outVat;
+        revenueInclVat[q] += rq + outVat;
+      }
+      volumeByStream[stream.id] = sVol;
+      revenueByStream[stream.id] = sRev;
+    }
+  } else {
+    // Backward-compatible legacy production revenue calculation
+    const linesCount = getScalarParam(project, overrides, 'lines_count', 0);
+    const capacityPerLine = getScalarParam(project, overrides, 'capacity_per_line', 0);
+    const unitPrice = getScalarParam(project, overrides, 'unit_price', 0);
+    for (let q = 0; q < Q_COUNT; q++) {
+      volume[q] = linesCount * capacityPerLine * (rampUp[q] / 100);
+      revenueExclVat[q] = ((volume[q] * unitPrice) / 1000) * inflationFactor[q] * revMult;
+      const outVat = revenueExclVat[q] * (vatRate / 100);
+      revenueOutputVat[q] = outVat;
+      revenueInclVat[q] = revenueExclVat[q] + outVat;
+    }
+  }
 
   // CAPEX schedule, Cash Outflow (with VAT + payment delay) & Straight-Line Depreciation
   const capexByItem: Record<string, number[]> = {};
@@ -337,18 +420,14 @@ export function computeFinancialModel(
       if (item.fixedSchedule && item.fixedSchedule.length > 0 && !item.formula) {
         val = item.fixedSchedule[q] ?? 0;
       } else {
-        // Build variable scope for quarter q
+        // Build full dynamic variable scope for quarter q
         const scope: Record<string, number> = {
-          q,
+          ...buildParamScope(q),
           volume: volume[q],
           revenue: revenueExclVat[q],
-          rampUp: rampUp[q],
-          inflationFactor: inflationFactor[q],
         };
-        for (const p of project.parameters) {
-          const ov = overrides[p.id];
-          const raw = ov !== undefined ? ov : p.value;
-          scope[p.id] = Array.isArray(raw) ? raw[q] ?? raw[raw.length - 1] ?? 0 : raw;
+        for (const sId of Object.keys(revenueByStream)) {
+          scope[sId] = revenueByStream[sId][q];
         }
         val = Math.max(0, evaluateSafeFormula(item.formula, scope));
       }
@@ -393,7 +472,7 @@ export function computeFinancialModel(
 
     // VAT: Output VAT minus Input VAT (from OPEX + CAPEX)
     // Positive netVatToPay means cash outflow to tax authority -> negative in CashFlow
-    const outputVat = revenueExclVat[q] * (vatRate / 100);
+    const outputVat = revenueOutputVat[q];
     const inputVat = opexInputVat[q] + capexInputVat[q];
     const netVatFlow = inputVat - outputVat; // positive = VAT refund inflow, negative = VAT payment outflow
     vatBalance[q] = netVatFlow;
@@ -450,8 +529,10 @@ export function computeFinancialModel(
   return {
     periods: PERIODS,
     volume,
+    volumeByStream,
     rampUp,
     inflationFactor,
+    revenueByStream,
     revenueExclVat,
     revenueInclVat,
     capexByItem,
@@ -475,8 +556,10 @@ export function computeFinancialModel(
 }
 
 /**
- * Deterministic Sensitivity Analysis (Tornado Chart data).
- * Perturbs key project drivers and measures exact NPV delta.
+ * Dynamic Deterministic Sensitivity Analysis (Tornado Chart data).
+ * Automatically discovers the most influential parameters referenced in the project's
+ * revenue & OPEX formulas (works for any industry: metallurgy, mining, construction, etc.),
+ * plus total CAPEX and WACC, perturbs each by ±shockPct%, and ranks by exact NPV spread.
  */
 export function computeTornadoSensitivity(
   project: FinancialProject,
@@ -489,144 +572,140 @@ export function computeTornadoSensitivity(
   const scenario = project.scenarios.find((s) => s.id === scenarioId) ?? project.scenarios[0];
   const baseOverrides = scenario?.parameterOverrides ?? {};
 
-  const getBaseNum = (id: string, fallback: number): number => {
-    const ov = baseOverrides[id];
-    if (typeof ov === 'number') return ov;
-    const p = project.parameters.find((x) => x.id === id);
-    return p && typeof p.value === 'number' ? p.value : fallback;
-  };
-
   const downFactor = 1 - shockPct / 100;
   const upFactor = 1 + shockPct / 100;
   const waccShift = Math.max(1, Math.round(shockPct / 5));
-
-  const unitPriceBase = getBaseNum('unit_price', 1150);
-  const rawCostBase = getBaseNum('raw_cost_per_unit', 460);
-  const capPerLineBase = getBaseNum('capacity_per_line', 45);
-  const avgSalaryBase = getBaseNum('avg_salary', 110);
-  const waccBase = getBaseNum('discount_rate', 18);
-  const baseCapexTotal = baseResult.kpis.totalCapex;
-
   const pctLabel = `±${shockPct}%`;
 
-  const tests: Array<{
-    driverId: string;
-    driverName: string;
-    deltaLabel: string;
-    lowParamLabel: string;
-    highParamLabel: string;
-    lowRun: () => number;
-    highRun: () => number;
-  }> = [
-    {
-      driverId: 'unit_price',
-      driverName: 'Отпускная цена',
+  // Collect parameter IDs actually referenced in revenue or OPEX formulas
+  const referencedIds = new Set<string>();
+  (project.revenueStreams ?? []).forEach((rs) => {
+    if (rs.volumeFormula) {
+      extractFormulaIdentifiers(rs.volumeFormula).forEach((id) => referencedIds.add(id));
+    }
+    extractFormulaIdentifiers(rs.formula).forEach((id) => referencedIds.add(id));
+  });
+  project.opex.forEach((op) => {
+    extractFormulaIdentifiers(op.formula).forEach((id) => referencedIds.add(id));
+  });
+  // Legacy revenue parameters if no streams defined
+  if (!project.revenueStreams || project.revenueStreams.length === 0) {
+    ['unit_price', 'capacity_per_line', 'lines_count'].forEach((id) => referencedIds.add(id));
+  }
+
+  const excludedMacro = new Set([
+    'vat_rate',
+    'profit_tax_rate',
+    'payroll_tax_rate',
+    'inflation_rate',
+    'discount_rate',
+  ]);
+
+  const bars: TornadoBar[] = [];
+
+  // 1. Dynamically test all active scalar parameters of this project
+  for (const param of project.parameters) {
+    if (excludedMacro.has(param.id)) continue;
+    if (Array.isArray(param.value)) continue;
+    const ov = baseOverrides[param.id];
+    const baseVal = typeof ov === 'number' ? ov : param.value;
+    if (!Number.isFinite(baseVal) || Math.abs(baseVal) < 1e-6) continue;
+    if (referencedIds.size > 0 && !referencedIds.has(param.id)) continue;
+
+    const valDown = baseVal * downFactor;
+    const valUp = baseVal * upFactor;
+    const npvDown = computeFinancialModel(project, scenarioId, {
+      paramOverrides: { [param.id]: valDown },
+    }).kpis.npv;
+    const npvUp = computeFinancialModel(project, scenarioId, {
+      paramOverrides: { [param.id]: valUp },
+    }).kpis.npv;
+
+    const spread = Math.abs(npvUp - npvDown);
+    if (spread < 0.05) continue;
+
+    const decimals = Math.abs(baseVal) >= 100 ? 0 : Math.abs(baseVal) >= 10 ? 1 : 2;
+    const unitSuffix = param.unit ? ` ${param.unit}` : '';
+    const downLabel = `${formatNumberRu(valDown, decimals)}${unitSuffix}`;
+    const upLabel = `${formatNumberRu(valUp, decimals)}${unitSuffix}`;
+
+    // Always orient lowNpv = worse NPV (red/stress), highNpv = better NPV (green/upside)
+    const upIsBetter = npvUp >= npvDown;
+    const lowNpv = upIsBetter ? npvDown : npvUp;
+    const highNpv = upIsBetter ? npvUp : npvDown;
+    const lowParamLabel = upIsBetter ? downLabel : upLabel;
+    const highParamLabel = upIsBetter ? upLabel : downLabel;
+
+    bars.push({
+      driverId: param.id,
+      driverName: param.name,
       deltaLabel: pctLabel,
-      lowParamLabel: `${formatNumberRu(unitPriceBase * downFactor, 0)} ₽/ед.`,
-      highParamLabel: `${formatNumberRu(unitPriceBase * upFactor, 0)} ₽/ед.`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { unit_price: unitPriceBase * downFactor },
-        }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { unit_price: unitPriceBase * upFactor },
-        }).kpis.npv,
-    },
-    {
-      driverId: 'raw_cost_per_unit',
-      driverName: 'Цена сырья на ед.',
-      deltaLabel: pctLabel,
-      lowParamLabel: `${formatNumberRu(rawCostBase * upFactor, 0)} ₽/ед.`,
-      highParamLabel: `${formatNumberRu(rawCostBase * downFactor, 0)} ₽/ед.`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { raw_cost_per_unit: rawCostBase * upFactor },
-        }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { raw_cost_per_unit: rawCostBase * downFactor },
-        }).kpis.npv,
-    },
-    {
+      lowParamLabel,
+      highParamLabel,
+      lowNpv,
+      highNpv,
+      baseNpv,
+      lowDelta: lowNpv - baseNpv,
+      highDelta: highNpv - baseNpv,
+      spread,
+    });
+  }
+
+  // 2. Total CAPEX sensitivity
+  const baseCapexTotal = baseResult.kpis.totalCapex;
+  if (baseCapexTotal > 0.01) {
+    const lowNpv = computeFinancialModel(project, scenarioId, {
+      capexMultiplier: upFactor,
+    }).kpis.npv;
+    const highNpv = computeFinancialModel(project, scenarioId, {
+      capexMultiplier: downFactor,
+    }).kpis.npv;
+    bars.push({
       driverId: 'capex_total',
       driverName: 'Бюджет CAPEX',
       deltaLabel: pctLabel,
       lowParamLabel: `${formatNumberRu(baseCapexTotal * upFactor, 1)} млн ₽`,
       highParamLabel: `${formatNumberRu(baseCapexTotal * downFactor, 1)} млн ₽`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, { capexMultiplier: upFactor }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, { capexMultiplier: downFactor }).kpis.npv,
-    },
-    {
-      driverId: 'capacity_per_line',
-      driverName: 'Мощность / загрузка',
-      deltaLabel: pctLabel,
-      lowParamLabel: `${formatNumberRu(capPerLineBase * downFactor, 1)} тыс.`,
-      highParamLabel: `${formatNumberRu(capPerLineBase * upFactor, 1)} тыс.`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { capacity_per_line: capPerLineBase * downFactor },
-        }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { capacity_per_line: capPerLineBase * upFactor },
-        }).kpis.npv,
-    },
-    {
-      driverId: 'avg_salary',
-      driverName: 'Средняя зарплата (ФОТ)',
-      deltaLabel: pctLabel,
-      lowParamLabel: `${formatNumberRu(avgSalaryBase * upFactor, 0)} тыс. ₽`,
-      highParamLabel: `${formatNumberRu(avgSalaryBase * downFactor, 0)} тыс. ₽`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { avg_salary: avgSalaryBase * upFactor },
-        }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { avg_salary: avgSalaryBase * downFactor },
-        }).kpis.npv,
-    },
-    {
-      driverId: 'discount_rate',
-      driverName: 'Ставка дисконтирования',
-      deltaLabel: `±${waccShift} п.п.`,
-      lowParamLabel: `${formatNumberRu(waccBase + waccShift, 1)}%`,
-      highParamLabel: `${formatNumberRu(Math.max(2, waccBase - waccShift), 1)}%`,
-      lowRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { discount_rate: waccBase + waccShift },
-        }).kpis.npv,
-      highRun: () =>
-        computeFinancialModel(project, scenarioId, {
-          paramOverrides: { discount_rate: Math.max(2, waccBase - waccShift) },
-        }).kpis.npv,
-    },
-  ];
+      lowNpv,
+      highNpv,
+      baseNpv,
+      lowDelta: lowNpv - baseNpv,
+      highDelta: highNpv - baseNpv,
+      spread: Math.abs(highNpv - lowNpv),
+    });
+  }
 
-  return tests
-    .map((t) => {
-      const lowNpv = t.lowRun();
-      const highNpv = t.highRun();
-      const lowDelta = lowNpv - baseNpv;
-      const highDelta = highNpv - baseNpv;
-      return {
-        driverId: t.driverId,
-        driverName: t.driverName,
-        deltaLabel: t.deltaLabel,
-        lowParamLabel: t.lowParamLabel,
-        highParamLabel: t.highParamLabel,
-        lowNpv,
-        highNpv,
-        baseNpv,
-        lowDelta,
-        highDelta,
-        spread: Math.abs(highDelta - lowDelta),
-      };
-    })
-    .sort((a, b) => b.spread - a.spread);
+  // 3. WACC / Discount Rate sensitivity
+  const waccParam = project.parameters.find((p) => p.id === 'discount_rate');
+  const waccOv = baseOverrides['discount_rate'];
+  const waccBase =
+    typeof waccOv === 'number'
+      ? waccOv
+      : waccParam && typeof waccParam.value === 'number'
+        ? waccParam.value
+        : 18;
+  const waccLowNpv = computeFinancialModel(project, scenarioId, {
+    paramOverrides: { discount_rate: waccBase + waccShift },
+  }).kpis.npv;
+  const waccHighNpv = computeFinancialModel(project, scenarioId, {
+    paramOverrides: { discount_rate: Math.max(2, waccBase - waccShift) },
+  }).kpis.npv;
+
+  bars.push({
+    driverId: 'discount_rate',
+    driverName: 'Ставка дисконтирования (WACC)',
+    deltaLabel: `±${waccShift} п.п.`,
+    lowParamLabel: `${formatNumberRu(waccBase + waccShift, 1)}%`,
+    highParamLabel: `${formatNumberRu(Math.max(2, waccBase - waccShift), 1)}%`,
+    lowNpv: waccLowNpv,
+    highNpv: waccHighNpv,
+    baseNpv,
+    lowDelta: waccLowNpv - baseNpv,
+    highDelta: waccHighNpv - baseNpv,
+    spread: Math.abs(waccHighNpv - waccLowNpv),
+  });
+
+  return bars.sort((a, b) => b.spread - a.spread).slice(0, 6);
 }
 
 /**

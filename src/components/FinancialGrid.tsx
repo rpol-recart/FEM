@@ -37,6 +37,7 @@ interface FinancialGridProps {
   onUpdateCapexCell: (capexId: string, qIdx: number, newVal: number) => void;
   onUpdateOpexFormula: (opexId: string, newFormula: string) => void;
   onApproveAiOrigin: (section: 'parameters' | 'capex' | 'opex', id: string) => void;
+  onAddManualParameter?: (param: { id: string; name: string; unit: string; value: number }) => void;
   onAddManualCapex: (name: string) => void;
   onAddManualOpex: (name: string, formula: string) => void;
   pendingChanges: ProposedChange[];
@@ -68,6 +69,7 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   onUpdateCapexCell,
   onUpdateOpexFormula,
   onApproveAiOrigin,
+  onAddManualParameter,
   onAddManualCapex,
   onAddManualOpex,
   pendingChanges,
@@ -82,8 +84,11 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<EditingCellState | null>(null);
   const [editingFormula, setEditingFormula] = useState<string | null>(null);
-  const [addingKind, setAddingKind] = useState<'capex' | 'opex' | null>(null);
+  const [addingKind, setAddingKind] = useState<'param' | 'capex' | 'opex' | null>(null);
   const [newRowName, setNewRowName] = useState('');
+  const [newParamId, setNewParamId] = useState('');
+  const [newParamUnit, setNewParamUnit] = useState('т');
+  const [newParamValue, setNewParamValue] = useState('100');
   const [newRowFormula, setNewRowFormula] = useState('revenue * 0.02 * inflationFactor');
   const [selectedValues, setSelectedValues] = useState<number[]>([]);
   const editInputRef = useRef<HTMLInputElement>(null);
@@ -229,6 +234,18 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   const displayProject = hasDiff ? previewProject : project;
   const displayComputed = hasDiff ? previewComputed : computed;
 
+  const revenueStreamRows = (displayProject.revenueStreams ?? []).map((rs) => ({
+    id: rs.id,
+    name: `Выручка: ${rs.name}`,
+    values: displayComputed.revenueByStream[rs.id] ?? Array(PERIODS.length).fill(0),
+    oldValues: computed.revenueByStream[rs.id] ?? Array(PERIODS.length).fill(0),
+    origin: rs.origin,
+    formula: rs.formula,
+    upstreamIds: extractFormulaIdentifiers(
+      `${rs.volumeFormula ?? ''} ${rs.formula}`
+    ),
+  }));
+
   // CashFlow structured rows
   const cashflowRows: Array<{
     id: string;
@@ -245,16 +262,28 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
   }> = [
     {
       id: 'cf_volume',
-      name: 'Объем производства (тыс. ед.)',
+      name: 'Объем производства / отгрузки',
       values: displayComputed.volume,
       oldValues: computed.volume,
       origin: 'link',
-      formula: 'lines_count * capacity_per_line * (ramp_up / 100)',
-      upstreamIds: ['lines_count', 'capacity_per_line', 'ramp_up'],
+      formula:
+        displayProject.revenueStreams && displayProject.revenueStreams.length > 0
+          ? displayProject.revenueStreams
+              .map((r) => r.volumeFormula)
+              .filter(Boolean)
+              .join(' + ') || 'Физический объем'
+          : 'lines_count * capacity_per_line * (ramp_up / 100)',
+      upstreamIds:
+        displayProject.revenueStreams && displayProject.revenueStreams.length > 0
+          ? extractFormulaIdentifiers(
+              displayProject.revenueStreams.map((r) => r.volumeFormula ?? '').join(' ')
+            )
+          : ['lines_count', 'capacity_per_line', 'ramp_up'],
     },
+    ...revenueStreamRows,
     {
       id: 'cf_revenue',
-      name: 'Выручка (без НДС)',
+      name: 'Итого Выручка (без НДС)',
       values: displayComputed.revenueExclVat,
       oldValues: computed.revenueExclVat,
       origin: 'link',
@@ -572,23 +601,112 @@ export const FinancialGrid: React.FC<FinancialGridProps> = ({
                     colSpan={PERIODS.length + 3}
                     className="px-3 py-1.5 font-semibold text-slate-800"
                   >
-                    <button
-                      type="button"
-                      onClick={() => toggleGroup('parameters')}
-                      className="flex items-center gap-1.5 w-full text-left cursor-pointer"
-                    >
-                      {collapsed['parameters'] ? (
-                        <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup('parameters')}
+                        className="flex items-center gap-1.5 text-left cursor-pointer"
+                      >
+                        {collapsed['parameters'] ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                        )}
+                        <span>Слой 1 · Параметры и драйверы проекта</span>
+                        <span className="text-[11px] font-normal text-slate-500 ml-1">
+                          {isBaseScenario ? 'двойной клик для ввода' : 'активен сценарий'}
+                        </span>
+                      </button>
+                      {isBaseScenario && onAddManualParameter && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingKind('param');
+                            setNewRowName('');
+                            setNewParamId('');
+                            setNewParamUnit('т');
+                            setNewParamValue('100');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Добавить параметр</span>
+                        </button>
                       )}
-                      <span>Слой 1 · Параметры и драйверы проекта</span>
-                      <span className="text-[11px] font-normal text-slate-500 ml-1">
-                        {isBaseScenario ? 'двойной клик для ввода' : 'активен сценарий'}
-                      </span>
-                    </button>
+                    </div>
                   </td>
                 </tr>
+
+                {addingKind === 'param' && onAddManualParameter && (
+                  <tr className="bg-blue-50/40">
+                    <td colSpan={PERIODS.length + 3} className="px-3 py-2">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!newRowName.trim()) return;
+                          const cleanId = (
+                            newParamId.trim() ||
+                            `param_${Date.now().toString().slice(-4)}`
+                          )
+                            .replace(/[^a-zA-Z0-9_]/g, '_')
+                            .toLowerCase();
+                          onAddManualParameter({
+                            id: cleanId,
+                            name: newRowName.trim(),
+                            unit: newParamUnit.trim() || 'ед.',
+                            value: Number(newParamValue.replace(',', '.')) || 0,
+                          });
+                          setAddingKind(null);
+                        }}
+                        className="flex flex-wrap items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={newRowName}
+                          onChange={(e) => setNewRowName(e.target.value)}
+                          placeholder="Название (напр. Содержание Fe в руде)"
+                          autoFocus
+                          className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded w-60 focus:outline-none focus:border-blue-500"
+                        />
+                        <input
+                          type="text"
+                          value={newParamId}
+                          onChange={(e) => setNewParamId(e.target.value)}
+                          placeholder="Код DSL (напр. fe_grade_pct)"
+                          className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded w-44 focus:outline-none focus:border-blue-500"
+                        />
+                        <input
+                          type="text"
+                          value={newParamUnit}
+                          onChange={(e) => setNewParamUnit(e.target.value)}
+                          placeholder="Ед."
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-20 focus:outline-none"
+                        />
+                        <input
+                          type="number"
+                          step="any"
+                          value={newParamValue}
+                          onChange={(e) => setNewParamValue(e.target.value)}
+                          placeholder="Значение"
+                          className="px-2 py-1 text-xs font-mono text-right bg-white border border-slate-300 rounded w-24 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="px-2.5 py-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded cursor-pointer"
+                        >
+                          Добавить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddingKind(null)}
+                          className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          Отмена
+                        </button>
+                      </form>
+                    </td>
+                  </tr>
+                )}
 
                 {!collapsed['parameters'] &&
                   displayProject.parameters

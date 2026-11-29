@@ -79,7 +79,7 @@ export const TopBarAndKpiStrip: React.FC<TopBarAndKpiStripProps> = ({
         {/* Zone 1: Brand + Context Breadcrumb */}
         <div className="flex items-center gap-3 min-w-0">
           <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            Калькулум
+            ФЭМ Лаб
           </span>
           <span className="text-slate-300 select-none" aria-hidden="true">
             /

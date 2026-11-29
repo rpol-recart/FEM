@@ -64,7 +64,7 @@ export async function buildLiveExcelBuffer(
   scenarioName: string
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
-  wb.creator = 'Калькулум';
+  wb.creator = 'ФЭМ Лаб';
   wb.created = new Date();
 
   const qCount = PERIODS.length; // 8 quarters: columns C..J (cols 3..10), Total in col K (11)
@@ -164,7 +164,10 @@ export async function buildLiveExcelBuffer(
   for (let q = 0; q < qCount; q++) {
     const col = colLetter(firstQCol + q);
     const cell = rowCapexTot.getCell(firstQCol + q);
-    cell.value = { formula: `SUM(${col}${capexStartRow}:${col}${capexEndRow})` };
+    cell.value =
+      project.capex.length > 0
+        ? { formula: `SUM(${col}${capexStartRow}:${col}${capexEndRow})` }
+        : 0;
     cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: BLACK_FORMULA } };
     cell.numFmt = '#,##0.0';
     cell.alignment = { horizontal: 'right' };
@@ -264,7 +267,10 @@ export async function buildLiveExcelBuffer(
   for (let q = 0; q < qCount; q++) {
     const col = colLetter(firstQCol + q);
     const cell = rowOpexTot.getCell(firstQCol + q);
-    cell.value = { formula: `SUM(${col}${opexStartRow}:${col}${opexEndRow})` };
+    cell.value =
+      project.opex.length > 0
+        ? { formula: `SUM(${col}${opexStartRow}:${col}${opexEndRow})` }
+        : 0;
     cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: BLACK_FORMULA } };
     cell.numFmt = '#,##0.0';
     cell.alignment = { horizontal: 'right' };
@@ -415,7 +421,7 @@ export async function buildLiveExcelBuffer(
   wsCf.getCell('A15').value = 'Ключевые инвестиционные показатели (живые формулы)';
   wsCf.getCell('A15').font = { name: 'Calibri', size: 11, bold: true, color: { argb: BLACK_FORMULA } };
 
-  const waccRow = paramRowMap['discount_rate'] ?? 14;
+  const waccRow = paramRowMap['discount_rate'] ?? 4;
   const kpiRows: Array<{ label: string; value: number | { formula: string }; fmt: string }> = [
     {
       label: 'NPV (чистая приведенная стоимость, млн ₽)',

@@ -66,19 +66,28 @@ export const DriverGraphView: React.FC<DriverGraphViewProps> = ({
       });
     });
 
-    // Column 1: Core Parameters (top 8 most influential)
-    const keyParamIds = [
-      'lines_count',
-      'capacity_per_line',
-      'ramp_up',
-      'unit_price',
-      'raw_cost_per_unit',
-      'headcount',
-      'avg_salary',
-      'rent_percent',
+    // Column 1: Dynamically discover parameters actually referenced in Revenue & OPEX formulas (+ discount_rate)
+    const revenueParamIds = new Set<string>();
+    (project.revenueStreams ?? []).forEach((rs) => {
+      if (rs.volumeFormula) {
+        extractFormulaIdentifiers(rs.volumeFormula).forEach((v) => revenueParamIds.add(v));
+      }
+      extractFormulaIdentifiers(rs.formula).forEach((v) => revenueParamIds.add(v));
+    });
+    const opexParamIds = new Set<string>();
+    project.opex.forEach((op) => {
+      extractFormulaIdentifiers(op.formula).forEach((v) => opexParamIds.add(v));
+    });
+
+    const activeParamIds = new Set<string>([
+      ...revenueParamIds,
+      ...opexParamIds,
       'discount_rate',
-    ];
-    const shownParams = project.parameters.filter((p) => keyParamIds.includes(p.id));
+    ]);
+    const filteredParams = project.parameters.filter((p) => activeParamIds.has(p.id));
+    const shownParams = (
+      filteredParams.length > 0 ? filteredParams : project.parameters
+    ).slice(0, 10);
     shownParams.forEach((p, idx) => {
       const displayVal = Array.isArray(p.value)
         ? `${p.value[0]}% → ${p.value[p.value.length - 1]}%`
@@ -155,8 +164,11 @@ export const DriverGraphView: React.FC<DriverGraphViewProps> = ({
           linkList.push({ from: `param:${v}`, to: nodeId });
         }
         if (v === 'volume' || v === 'revenue') {
-          linkList.push({ from: 'param:ramp_up', to: nodeId });
-          if (v === 'revenue') linkList.push({ from: 'param:unit_price', to: nodeId });
+          revenueParamIds.forEach((rp) => {
+            if (shownParams.some((sp) => sp.id === rp)) {
+              linkList.push({ from: `param:${rp}`, to: nodeId });
+            }
+          });
         }
       });
       if (op.sourceRef) {
@@ -233,8 +245,12 @@ export const DriverGraphView: React.FC<DriverGraphViewProps> = ({
       });
     });
 
-    // Connect Parameters -> Revenue
-    ['lines_count', 'capacity_per_line', 'ramp_up', 'unit_price'].forEach((pid) => {
+    // Connect Parameters -> Revenue dynamically from revenueStreams formulas
+    const revSources =
+      revenueParamIds.size > 0
+        ? Array.from(revenueParamIds)
+        : ['lines_count', 'capacity_per_line', 'ramp_up', 'unit_price'];
+    revSources.forEach((pid) => {
       if (shownParams.some((p) => p.id === pid)) {
         linkList.push({ from: `param:${pid}`, to: 'cf:revenue' });
       }

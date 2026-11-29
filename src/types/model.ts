@@ -82,6 +82,20 @@ export interface OpexItem {
   note?: string;
 }
 
+export interface RevenueStream {
+  id: string;
+  name: string;
+  unit: string;
+  /** Optional DSL formula for physical production/sales volume in quarter q */
+  volumeFormula?: string;
+  /** Safe deterministic DSL formula for quarterly revenue excl. VAT (mln RUB) */
+  formula: string;
+  vatRate: number; // % (e.g. 20 domestic, 0 export)
+  origin: CellOrigin;
+  sourceRef?: SourceReference;
+  note?: string;
+}
+
 export interface ScenarioModifier {
   id: string;
   name: string;
@@ -100,6 +114,7 @@ export interface FinancialProject {
   currency: 'млн ₽';
   documents: SourceDocument[];
   parameters: ModelParameter[];
+  revenueStreams?: RevenueStream[];
   capex: CapexItem[];
   opex: OpexItem[];
   scenarios: ScenarioModifier[];
@@ -135,9 +150,11 @@ export interface ModelKPIs {
 
 export interface ComputedModelResult {
   periods: readonly string[];
-  volume: number[]; // тыс. ед.
+  volume: number[]; // тыс. ед. / физ. объем
+  volumeByStream: Record<string, number[]>;
   rampUp: number[]; // %
   inflationFactor: number[];
+  revenueByStream: Record<string, number[]>;
   revenueExclVat: number[];
   revenueInclVat: number[];
   capexByItem: Record<string, number[]>;
@@ -198,6 +215,8 @@ export interface AuditFinding {
 export type DiffActionType =
   | 'update_parameter'
   | 'add_parameter'
+  | 'add_revenue'
+  | 'update_revenue_formula'
   | 'update_capex_schedule'
   | 'add_capex'
   | 'add_opex'
@@ -218,6 +237,7 @@ export interface ProposedChange {
   shiftQuarters?: number;
   scalePercent?: number;
   newParameter?: Omit<ModelParameter, 'origin'>;
+  newRevenueItem?: Omit<RevenueStream, 'origin'>;
   newCapexItem?: Omit<CapexItem, 'origin'>;
   newOpexItem?: Omit<OpexItem, 'origin'>;
   newScenario?: Omit<ScenarioModifier, 'id'>;

@@ -52,6 +52,14 @@ app.post('/api/agent/chat', async (req, res) => {
         unit: p.unit,
         value: p.value,
       })),
+      revenueStreams: (project.revenueStreams ?? []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        unit: r.unit,
+        volumeFormula: r.volumeFormula,
+        formula: r.formula,
+        vatRate: r.vatRate,
+      })),
       capex: project.capex.map((c) => ({
         id: c.id,
         name: c.name,
@@ -80,20 +88,22 @@ app.post('/api/agent/chat', async (req, res) => {
       },
     };
 
-    const systemInstruction = `Ты — система специализированных LLM-агентов финансово-экономического моделирования (нейро-символьная архитектура):
-- builder (Агент-методолог): создает и меняет формулы драйверов OPEX, добавляет статьи CAPEX/OPEX, меняет параметры слоя 1.
-- scenario (Агент-аналитик сценариев): моделирует стресс-тесты (задержка стройки, рост CAPEX, изменение цен, создание новых сценариев).
+    const systemInstruction = `Ты — система специализированных LLM-агентов финансово-экономического моделирования промышленных и инфраструктурных проектов (металлургия, горнодобыча, строительство, ввод нового оборудования):
+- builder (Агент-методолог): создает произвольные технологические параметры проекта (Слой 1), формульные потоки выручки, формулы драйверов OPEX, добавляет статьи CAPEX/OPEX.
+- scenario (Агент-аналитик сценариев): моделирует стресс-тесты (задержка ввода оборудования, рост CAPEX, изменение цен металла/руды, создание новых сценариев).
 - analyst (Финансовый аналитик): отвечает на вопросы по модели, готовит краткую пояснительную записку для инвесткомитета.
 
 ВАЖНО:
 1. Ты НЕ считаешь итоговые таблицы вручную — ты предлагаешь структурированные правки (proposedChanges), которые детерминированное ядро пересчитает мгновенно и покажет финансисту в режиме Diff для подтверждения.
-2. Доступные переменные в DSL-формулах OPEX:
-   - Встроенные: volume (тыс. ед. в квартал), revenue (выручка без НДС, млн ₽), rampUp (загрузка, %), inflationFactor (индекс инфляции), q (индекс квартала 0..7).
-   - Параметры проекта (ID): ${project.parameters.map((p) => p.id).join(', ')}.
+2. Доступные переменные в DSL-формулах выручки и OPEX (движок поддерживает ЛЮБЫЕ кастомные ID параметров из слоя 1):
+   - Встроенные: volume (суммарный физ. объем из volumeFormula потоков выручки), revenue (выручка без НДС, млн ₽), rampUp (загрузка, %), inflationFactor (индекс инфляции), q (индекс квартала 0..7).
+   - Текущие параметры проекта (ID): ${project.parameters.map((p) => p.id).join(', ')}.
    - Функции: max(a, b), min(a, b), if(cond, a, b), round(x, n), abs(x), pow(a, b).
-   Пример формулы: max(revenue * 0.035, 1.1) * inflationFactor
 3. Типы proposedChanges:
-   - update_parameter: изменить параметр (targetId из parameters, newScalarValue или newQuarterlyValues [8 чисел]).
+   - add_parameter: создать новый специфический параметр проекта (newParamId в snake_case латиницей, newParamName, newParamUnit, newParamGroup: "production"|"staff"|"macro", newScalarValue или newQuarterlyValues [8 чисел]).
+   - update_parameter: изменить существующий параметр (targetId из parameters, newScalarValue или newQuarterlyValues [8 чисел]).
+   - add_revenue: добавить формульный поток выручки (newRevenueName, newRevenueUnit, newVolumeFormula опционально, newFormula для выручки в млн ₽ без НДС, vatRate).
+   - update_revenue_formula: обновить формулу существующего потока выручки (targetId из revenueStreams, newFormula).
    - add_opex: добавить новую статью OPEX (newOpexName, newOpexCategory: "Прямые затраты"|"Персонал"|"Аренда и ЖКХ"|"Обслуживание и логистика", newFormula, vatRate).
    - update_opex_formula: обновить формулу существующей статьи OPEX (targetId из opex, newFormula).
    - add_capex: добавить статью CAPEX (newCapexName, newCapexCategory: "Оборудование"|"СМР и монтаж"|"Инфраструктура"|"ПО и лицензии", newQuarterlyValues [8 чисел в млн ₽ без НДС], vatRate, depreciationYears).
@@ -142,11 +152,18 @@ ${message}`;
                   type: {
                     type: Type.STRING,
                     description:
-                      'One of: update_parameter, update_capex_schedule, add_capex, add_opex, update_opex_formula, shift_capex_quarters, scale_capex_percent, create_scenario',
+                      'One of: add_parameter, update_parameter, add_revenue, update_revenue_formula, update_capex_schedule, add_capex, add_opex, update_opex_formula, shift_capex_quarters, scale_capex_percent, create_scenario',
                   },
                   title: { type: Type.STRING },
                   rationale: { type: Type.STRING },
                   targetId: { type: Type.STRING },
+                  newParamId: { type: Type.STRING },
+                  newParamName: { type: Type.STRING },
+                  newParamUnit: { type: Type.STRING },
+                  newParamGroup: { type: Type.STRING },
+                  newRevenueName: { type: Type.STRING },
+                  newRevenueUnit: { type: Type.STRING },
+                  newVolumeFormula: { type: Type.STRING },
                   newScalarValue: { type: Type.NUMBER },
                   newQuarterlyValues: {
                     type: Type.ARRAY,
@@ -192,6 +209,55 @@ ${message}`;
         status: 'pending' as const,
       };
 
+      if (type === 'add_parameter') {
+        const isQ = Array.isArray(p.newQuarterlyValues) && p.newQuarterlyValues.length > 0;
+        const val = isQ
+          ? (p.newQuarterlyValues as number[]).slice(0, 8)
+          : typeof p.newScalarValue === 'number'
+            ? p.newScalarValue
+            : 0;
+        if (isQ) {
+          while ((val as number[]).length < 8) {
+            (val as number[]).push((val as number[])[(val as number[]).length - 1] ?? 0);
+          }
+        }
+        const rawId = String(p.newParamId ?? p.targetId ?? `param_${idx}`)
+          .replace(/[^a-zA-Z0-9_]/g, '_')
+          .toLowerCase();
+        const grp = ['production', 'staff', 'macro'].includes(String(p.newParamGroup))
+          ? String(p.newParamGroup)
+          : 'production';
+        return {
+          ...base,
+          targetId: rawId,
+          newValue: val,
+          newParameter: {
+            id: rawId,
+            name: String(p.newParamName ?? p.title ?? rawId),
+            group: grp,
+            unit: String(p.newParamUnit ?? 'ед.'),
+            value: val,
+            isQuarterly: isQ,
+          },
+        };
+      }
+      if (type === 'add_revenue') {
+        return {
+          ...base,
+          newRevenueItem: {
+            id: `rev_ai_${Date.now()}_${idx}`,
+            name: String(p.newRevenueName ?? p.title ?? 'Поток выручки'),
+            unit: String(p.newRevenueUnit ?? 'тыс. ед.'),
+            volumeFormula: p.newVolumeFormula ? String(p.newVolumeFormula) : undefined,
+            formula: String(p.newFormula ?? '0'),
+            vatRate: typeof p.vatRate === 'number' ? p.vatRate : 20,
+            note: String(p.rationale ?? ''),
+          },
+        };
+      }
+      if (type === 'update_revenue_formula') {
+        return { ...base, newFormula: String(p.newFormula ?? '') };
+      }
       if (type === 'update_parameter') {
         const val = Array.isArray(p.newQuarterlyValues) && p.newQuarterlyValues.length > 0
           ? (p.newQuarterlyValues as number[]).slice(0, 8)
@@ -313,14 +379,19 @@ app.post('/api/agent/ingest', async (req, res) => {
 
     const ai = getGeminiClient();
 
-    const systemInstruction = `Ты — Агент-парсер финансовых документов (Data Ingestion Agent).
-Твоя задача: извлечь из сметы, коммерческого предложения (КП) или ТЭО структурированные статьи CAPEX, OPEX или обновления параметров проекта.
-Правила нормализации:
-1. Все суммы CAPEX переводи в млн ₽ БЕЗ НДС (если в документе цена с НДС 20%, раздели на 1.2 и укажи это в rationale).
-2. Распределяй CAPEX по 8 кварталам [Q1 2026, Q2 2026, Q3 2026, Q4 2026, Q1 2027, Q2 2027, Q3 2027, Q4 2027]. Если период не указан, ставь в Q1 или Q2 2026.
-3. Для каждой извлеченной позиции обязательно укажи точную цитату из документа (sourceQuote) и номер страницы (page, по умолчанию 1).
-4. Также верни краткий перечень строк документа (extractedLines), чтобы пользователь мог открыть исходник с подсветкой в Инспекторе.
-Доступные ID параметров проекта для обновления: ${project.parameters.map((p) => `${p.id} (${p.name}, ${p.unit})`).join(', ')}.`;
+    const systemInstruction = `Ты — Агент-парсер финансовых документов и методолог для промышленных, металлургических, горнодобывающих и строительных проектов (Data Ingestion Agent).
+Твоя задача: извлечь из ТЭО, сметы или КП ПОЛНУЮ динамическую структуру модели:
+1. newParameters: СОЗДАЙ любые уникальные для данного проекта технологические параметры (Слой 1), которых ещё нет в проекте (например: heats_per_quarter, heat_weight_t, yield_pct, billet_price_kt, scrap_price_kt, scrap_ratio, elec_kwh_per_t, ore_mined_kt, fe_grade_pct, recovery_pct, stripping_ratio, ndpi_pct, jbi_lines, line_m3_quarter, ramp_up, headcount, avg_salary и т.д.). ID строго латиницей в snake_case! Для квартальных графиков (например ramp_up по 8 кварталам) передавай quarterlyValues (массив из 8 чисел), иначе scalarValue.
+2. parameterUpdates: обнови значения уже существующих параметров проекта (например discount_rate, inflation_rate).
+3. revenueStreams: если документ описывает выручку/выпуск продукции, создай 1 или несколько формульных потоков выручки (DSL):
+   - volumeFormula: формула физического выпуска за квартал (может ссылаться на любые созданные newParameters и существующие параметры).
+   - formula: формула квартальной выручки в млн ₽ БЕЗ НДС (может ссылаться на volume, любые параметры проекта и inflationFactor).
+   - ВАЖНО: проверяй размерность! Если volume в тыс. т, а цена в тыс. ₽/т, то volume * price_kt = млн ₽ (делить на 1000 НЕ нужно). Если volume в тыс. ед., а цена в ₽/ед., то volume * price / 1000 = млн ₽.
+4. capexItems: все капитальные затраты (оборудование, печи, самосвалы, СМР, инфраструктура) переводи в млн ₽ БЕЗ НДС (если указано с НДС 20%, раздели на 1.2). Распределяй по 8 кварталам [Q1 2026..Q4 2027].
+5. opexItems: формульные драйверы OPEX в млн ₽ БЕЗ НДС, использующие имена созданных параметров, volume, revenue, rampUp, inflationFactor, q и функции max/min/if.
+6. Для каждой извлеченной позиции укажи точную цитату sourceQuote и page (по умолчанию 1). Также верни extractedLines (до 24 ключевых строк исходника) для подсветки в Инспекторе.
+
+Уже существующие параметры проекта: ${project.parameters.map((p) => `${p.id} (${p.name}, ${p.unit})`).join(', ')}.`;
 
     const parts: Array<
       { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -338,7 +409,7 @@ app.post('/api/agent/ingest', async (req, res) => {
     parts.push({
       text: `Документ: ${fileName}\n${
         textContent ? `Содержимое документа:\n${textContent}\n` : ''
-      }Извлеки статьи CAPEX, OPEX и параметры с цитатами первоисточника.`,
+      }Извлеки уникальные параметры проекта (newParameters), обновления существующих параметров (parameterUpdates), потоки выручки (revenueStreams), CAPEX и OPEX с цитатами первоисточника.`,
     });
 
     const response = await ai.models.generateContent({
@@ -354,7 +425,64 @@ app.post('/api/agent/ingest', async (req, res) => {
             extractedLines: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: 'Ключевые строки исходного документа для просмотра и подсветки цитат (до 12 строк).',
+              description: 'Ключевые строки исходного документа для просмотра и подсветки цитат (до 24 строк).',
+            },
+            newParameters: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING, description: 'Латинский snake_case идентификатор, например fe_grade_pct или heats_per_quarter' },
+                  name: { type: Type.STRING },
+                  group: { type: Type.STRING, description: 'production | staff | macro' },
+                  unit: { type: Type.STRING },
+                  scalarValue: { type: Type.NUMBER },
+                  quarterlyValues: {
+                    type: Type.ARRAY,
+                    items: { type: Type.NUMBER },
+                    description: 'Массив из 8 квартальных значений (например, для ramp_up в %).',
+                  },
+                  rationale: { type: Type.STRING },
+                  sourceQuote: { type: Type.STRING },
+                  page: { type: Type.INTEGER },
+                },
+                required: ['id', 'name', 'unit', 'rationale', 'sourceQuote'],
+              },
+            },
+            parameterUpdates: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  targetId: { type: Type.STRING },
+                  newValue: { type: Type.NUMBER },
+                  quarterlyValues: {
+                    type: Type.ARRAY,
+                    items: { type: Type.NUMBER },
+                  },
+                  rationale: { type: Type.STRING },
+                  sourceQuote: { type: Type.STRING },
+                  page: { type: Type.INTEGER },
+                },
+                required: ['targetId', 'rationale', 'sourceQuote'],
+              },
+            },
+            revenueStreams: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  unit: { type: Type.STRING },
+                  volumeFormula: { type: Type.STRING },
+                  formula: { type: Type.STRING },
+                  vatRate: { type: Type.NUMBER },
+                  rationale: { type: Type.STRING },
+                  sourceQuote: { type: Type.STRING },
+                  page: { type: Type.INTEGER },
+                },
+                required: ['name', 'formula', 'rationale', 'sourceQuote'],
+              },
             },
             capexItems: {
               type: Type.ARRAY,
@@ -389,27 +517,8 @@ app.post('/api/agent/ingest', async (req, res) => {
                 required: ['name', 'formula', 'rationale', 'sourceQuote'],
               },
             },
-            parameterUpdates: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  targetId: { type: Type.STRING },
-                  newValue: { type: Type.NUMBER },
-                  quarterlyValues: {
-                    type: Type.ARRAY,
-                    items: { type: Type.NUMBER },
-                    description: 'Массив из 8 квартальных значений (например, для ramp_up в %).',
-                  },
-                  rationale: { type: Type.STRING },
-                  sourceQuote: { type: Type.STRING },
-                  page: { type: Type.INTEGER },
-                },
-                required: ['targetId', 'rationale', 'sourceQuote'],
-              },
-            },
           },
-          required: ['summary', 'extractedLines', 'capexItems', 'opexItems', 'parameterUpdates'],
+          required: ['summary', 'extractedLines', 'newParameters', 'parameterUpdates', 'revenueStreams', 'capexItems', 'opexItems'],
         },
       },
     });
@@ -418,7 +527,7 @@ app.post('/api/agent/ingest', async (req, res) => {
     const docId = `doc_up_${Date.now()}`;
     const rawLines: string[] = Array.isArray(parsed.extractedLines) && parsed.extractedLines.length > 0
       ? parsed.extractedLines
-      : (textContent ?? 'Извлеченный документ').split('\n').filter(Boolean).slice(0, 18);
+      : (textContent ?? 'Извлеченный документ').split('\n').filter(Boolean).slice(0, 24);
 
     const ext = fileName.split('.').pop()?.toLowerCase();
     const kind = ext === 'pdf' ? 'pdf' : ext === 'xlsx' || ext === 'csv' ? 'xlsx' : ext === 'docx' ? 'docx' : 'txt';
@@ -452,11 +561,87 @@ app.post('/api/agent/ingest', async (req, res) => {
       'Аренда и ЖКХ',
       'Обслуживание и логистика',
     ];
+    const seenParamIds = new Set<string>();
 
+    // 1. New custom domain parameters
+    (parsed.newParameters ?? []).forEach((item: Record<string, unknown>, idx: number) => {
+      const cleanId = String(item.id ?? `param_${idx}`)
+        .replace(/[^a-zA-Z0-9_]/g, '_')
+        .toLowerCase();
+      if (!cleanId || seenParamIds.has(cleanId)) return;
+      seenParamIds.add(cleanId);
+
+      const quote = String(item.sourceQuote ?? '');
+      const sourceRef = {
+        docId,
+        docName: fileName,
+        page: Number(item.page ?? 1),
+        lineNumber: findLineNum(quote),
+        quote,
+      };
+      const isQArr =
+        Array.isArray(item.quarterlyValues) && item.quarterlyValues.length > 0;
+      const val = isQArr
+        ? (item.quarterlyValues as number[]).slice(0, 8)
+        : Number(item.scalarValue ?? 0);
+      if (isQArr) {
+        while ((val as number[]).length < 8) {
+          (val as number[]).push((val as number[])[(val as number[]).length - 1] ?? 0);
+        }
+      }
+      const grp = ['production', 'staff', 'macro'].includes(String(item.group))
+        ? String(item.group)
+        : 'production';
+      const unit = String(item.unit ?? 'ед.');
+      const name = String(item.name ?? cleanId);
+      const existsInProj = project.parameters.some((p) => p.id === cleanId);
+
+      const displaySummary = isQArr
+        ? `${(val as number[])[0]}% → ${(val as number[])[(val as number[]).length - 1]}%`
+        : `${val} ${unit}`;
+
+      if (existsInProj) {
+        proposedChanges.push({
+          id: `ingest_param_upd_${Date.now()}_${idx}`,
+          type: 'update_parameter',
+          title: `Параметр «${name}» → ${displaySummary}`,
+          rationale: String(item.rationale ?? ''),
+          targetId: cleanId,
+          newValue: val,
+          sourceRef,
+          status: 'pending',
+        });
+      } else {
+        proposedChanges.push({
+          id: `ingest_param_new_${Date.now()}_${idx}`,
+          type: 'add_parameter',
+          title: `Новый параметр «${name}» (${cleanId}) = ${displaySummary}`,
+          rationale: String(item.rationale ?? ''),
+          targetId: cleanId,
+          newValue: val,
+          newParameter: {
+            id: cleanId,
+            name,
+            group: grp,
+            unit,
+            value: val,
+            isQuarterly: isQArr,
+            sourceRef,
+          },
+          sourceRef,
+          status: 'pending',
+        });
+      }
+    });
+
+    // 2. Updates to existing parameters
     (parsed.parameterUpdates ?? []).forEach((item: Record<string, unknown>, idx: number) => {
       const targetId = String(item.targetId ?? '');
+      if (seenParamIds.has(targetId)) return;
       const exists = project.parameters.find((p) => p.id === targetId);
       if (!exists) return;
+      seenParamIds.add(targetId);
+
       const quote = String(item.sourceQuote ?? '');
       const sourceRef = {
         docId,
@@ -488,6 +673,36 @@ app.post('/api/agent/ingest', async (req, res) => {
         newValue: val,
         sourceRef,
         status: 'pending',
+      });
+    });
+
+    // 3. Formula-driven Revenue Streams
+    (parsed.revenueStreams ?? []).forEach((item: Record<string, unknown>, idx: number) => {
+      const quote = String(item.sourceQuote ?? '');
+      const sourceRef = {
+        docId,
+        docName: fileName,
+        page: Number(item.page ?? 1),
+        lineNumber: findLineNum(quote),
+        quote,
+      };
+      proposedChanges.push({
+        id: `ingest_rev_${Date.now()}_${idx}`,
+        type: 'add_revenue',
+        title: `Поток выручки: ${String(item.name)}`,
+        rationale: String(item.rationale ?? ''),
+        sourceRef,
+        status: 'pending',
+        newRevenueItem: {
+          id: `rev_doc_${Date.now()}_${idx}`,
+          name: String(item.name),
+          unit: String(item.unit ?? 'тыс. ед.'),
+          volumeFormula: item.volumeFormula ? String(item.volumeFormula) : undefined,
+          formula: String(item.formula ?? '0'),
+          vatRate: typeof item.vatRate === 'number' ? item.vatRate : 20,
+          sourceRef,
+          note: String(item.rationale ?? ''),
+        },
       });
     });
 
@@ -720,7 +935,7 @@ async function start() {
 
   const port = Number(process.env.PORT ?? 3000);
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Calculum Financial Modeling Server listening on http://0.0.0.0:${port}`);
+    console.log(`ФЭМ Лаб Financial Modeling Server listening on http://0.0.0.0:${port}`);
   });
 }
 

@@ -198,7 +198,7 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
     );
   };
 
-  const handleAddManualDriverFromDoc = (kind: 'opex' | 'capex') => {
+  const handleAddManualDriverFromDoc = (kind: 'opex' | 'capex' | 'revenue' | 'param') => {
     if (!parsedDoc) return;
     const firstLine = docLines[0];
     const sourceRef: SourceReference = {
@@ -210,45 +210,102 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
     };
 
     const id = `manual_ingest_${Date.now()}`;
-    const newChange: ProposedChange =
-      kind === 'opex'
-        ? {
-            id,
-            type: 'add_opex',
-            title: 'Новый драйвер OPEX из документа',
-            rationale: `Привязано вручную к документу «${parsedDoc.name}»`,
-            sourceRef,
-            status: 'pending',
-            newOpexItem: {
-              id: `opex_man_${Date.now()}`,
-              name: 'Новый операционный драйвер',
-              category: 'Обслуживание и логистика',
-              formula: 'max(revenue * 0.02, 0.8) * inflationFactor',
-              vatRate: 20,
-              sourceRef,
-            },
-          }
-        : {
-            id,
-            type: 'add_capex',
-            title: 'Новая статья CAPEX из документа',
-            rationale: `Привязано вручную к документу «${parsedDoc.name}»`,
-            sourceRef,
-            status: 'pending',
-            newCapexItem: {
-              id: `capex_man_${Date.now()}`,
-              name: 'Новое оборудование / СМР',
-              category: 'Оборудование',
-              schedule: [0, 8, 0, 0, 0, 0, 0, 0],
-              vatRate: 20,
-              paymentDelayQuarters: 0,
-              depreciationYears: 5,
-              sourceRef,
-            },
-          };
+    let newChange: ProposedChange;
+    if (kind === 'param') {
+      const pId = `custom_param_${Date.now().toString().slice(-4)}`;
+      newChange = {
+        id,
+        type: 'add_parameter',
+        title: `Новый параметр (${pId})`,
+        rationale: `Добавлен вручную из документа «${parsedDoc.name}»`,
+        targetId: pId,
+        newValue: 100,
+        newParameter: {
+          id: pId,
+          name: 'Новый технологический параметр',
+          group: 'production',
+          unit: 'ед.',
+          value: 100,
+          sourceRef,
+        },
+        sourceRef,
+        status: 'pending',
+      };
+    } else if (kind === 'revenue') {
+      newChange = {
+        id,
+        type: 'add_revenue',
+        title: 'Новый поток выручки из документа',
+        rationale: `Привязано вручную к документу «${parsedDoc.name}»`,
+        sourceRef,
+        status: 'pending',
+        newRevenueItem: {
+          id: `rev_man_${Date.now()}`,
+          name: 'Реализация продукции',
+          unit: 'тыс. т',
+          volumeFormula: '100 * (ramp_up / 100)',
+          formula: 'volume * 10 * inflationFactor',
+          vatRate: 20,
+          sourceRef,
+        },
+      };
+    } else if (kind === 'opex') {
+      newChange = {
+        id,
+        type: 'add_opex',
+        title: 'Новый драйвер OPEX из документа',
+        rationale: `Привязано вручную к документу «${parsedDoc.name}»`,
+        sourceRef,
+        status: 'pending',
+        newOpexItem: {
+          id: `opex_man_${Date.now()}`,
+          name: 'Новый операционный драйвер',
+          category: 'Обслуживание и логистика',
+          formula: 'max(revenue * 0.02, 0.8) * inflationFactor',
+          vatRate: 20,
+          sourceRef,
+        },
+      };
+    } else {
+      newChange = {
+        id,
+        type: 'add_capex',
+        title: 'Новая статья CAPEX из документа',
+        rationale: `Привязано вручную к документу «${parsedDoc.name}»`,
+        sourceRef,
+        status: 'pending',
+        newCapexItem: {
+          id: `capex_man_${Date.now()}`,
+          name: 'Новое оборудование / СМР',
+          category: 'Оборудование',
+          schedule: [0, 25, 0, 0, 0, 0, 0, 0],
+          vatRate: 20,
+          paymentDelayQuarters: 0,
+          depreciationYears: 10,
+          sourceRef,
+        },
+      };
+    }
 
     setDraftChanges((prev) => [...prev, { change: newChange, enabled: true }]);
   };
+
+  // Dynamic driver tokens = built-ins + existing project parameters + newly extracted parameters in Step 2
+  const dynamicDriverTokens = (() => {
+    const map = new Map<string, string>();
+    map.set('volume', 'Объем (volume)');
+    map.set('revenue', 'Выручка (revenue)');
+    map.set('inflationFactor', 'Инфляция');
+    project.parameters.forEach((p) => map.set(p.id, p.id));
+    draftChanges.forEach((d) => {
+      if (d.change.type === 'add_parameter' && d.change.newParameter) {
+        map.set(d.change.newParameter.id, d.change.newParameter.id);
+      }
+    });
+    return Array.from(map.entries())
+      .slice(0, 12)
+      .map(([id, label]) => ({ id, label }));
+  })();
 
   const handleCommit = (applyImmediately: boolean) => {
     if (!parsedDoc) return;
@@ -438,36 +495,53 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
           <>
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
-                <p className="text-xs text-slate-600 max-w-2xl">{parsedSummary}</p>
-                <div className="flex items-center gap-2 shrink-0">
+                <p className="text-xs text-slate-600 max-w-xl">{parsedSummary}</p>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleAddManualDriverFromDoc('param')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Параметр</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddManualDriverFromDoc('revenue')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Выручка</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleAddManualDriverFromDoc('opex')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>Драйвер OPEX</span>
+                    <span>OPEX</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleAddManualDriverFromDoc('capex')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>Статья CAPEX</span>
+                    <span>CAPEX</span>
                   </button>
                 </div>
               </div>
 
               {draftChanges.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 border border-slate-200 rounded-lg">
-                  Автоматически позиции не найдены. Добавьте драйвер OPEX или статью CAPEX кнопками выше и привяжите к нужной строке документа.
+                  Автоматически позиции не найдены. Добавьте параметр, поток выручки, OPEX или CAPEX кнопками выше и привяжите к нужной строке документа.
                 </div>
               ) : (
                 <div className="space-y-3">
                   {draftChanges.map(({ change, enabled }, idx) => {
                     const isOpex = change.type === 'add_opex' && change.newOpexItem;
                     const isCapex = change.type === 'add_capex' && change.newCapexItem;
+                    const isRevenue = change.type === 'add_revenue' && change.newRevenueItem;
                     const isParam =
                       change.type === 'update_parameter' || change.type === 'add_parameter';
                     const currentLineNum = change.sourceRef?.lineNumber ?? 1;
@@ -489,9 +563,43 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                               onChange={() => toggleDraftEnabled(idx)}
                               className="w-4 h-4 accent-blue-700 rounded cursor-pointer shrink-0"
                             />
-                            <span className="text-[11px] font-mono font-semibold text-slate-500 shrink-0">
-                              {isCapex ? 'CAPEX' : isOpex ? 'OPEX' : 'ПАРАМЕТР'}
+                            <span
+                              className={`text-[11px] font-mono font-semibold shrink-0 ${
+                                isRevenue
+                                  ? 'text-indigo-700'
+                                  : isCapex
+                                    ? 'text-blue-700'
+                                    : isOpex
+                                      ? 'text-emerald-700'
+                                      : 'text-slate-600'
+                              }`}
+                            >
+                              {isRevenue
+                                ? 'ВЫРУЧКА'
+                                : isCapex
+                                  ? 'CAPEX'
+                                  : isOpex
+                                    ? 'OPEX'
+                                    : 'ПАРАМЕТР'}
                             </span>
+
+                            {isRevenue && (
+                              <input
+                                type="text"
+                                value={change.newRevenueItem!.name}
+                                onChange={(e) =>
+                                  updateDraftChange(idx, (ch) => ({
+                                    ...ch,
+                                    title: `Поток выручки: ${e.target.value}`,
+                                    newRevenueItem: {
+                                      ...ch.newRevenueItem!,
+                                      name: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="flex-1 px-2 py-1 text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:bg-white focus:border-blue-500"
+                              />
+                            )}
 
                             {isCapex && (
                               <input
@@ -548,6 +656,12 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                                 updateDraftChange(idx, (ch) => ({
                                   ...ch,
                                   sourceRef: nextRef,
+                                  newParameter: ch.newParameter
+                                    ? { ...ch.newParameter, sourceRef: nextRef }
+                                    : undefined,
+                                  newRevenueItem: ch.newRevenueItem
+                                    ? { ...ch.newRevenueItem, sourceRef: nextRef }
+                                    : undefined,
                                   newCapexItem: ch.newCapexItem
                                     ? { ...ch.newCapexItem, sourceRef: nextRef }
                                     : undefined,
@@ -566,6 +680,72 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                             </select>
                           </div>
                         </div>
+
+                        {/* Revenue Stream DSL Editor */}
+                        {isRevenue && (
+                          <div className="mt-3 pl-6 space-y-2">
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                              <div className="md:col-span-5">
+                                <label className="text-[11px] text-slate-500 block mb-1">
+                                  Формула физ. объема (volumeFormula, опц.)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={change.newRevenueItem!.volumeFormula ?? ''}
+                                  onChange={(e) =>
+                                    updateDraftChange(idx, (ch) => ({
+                                      ...ch,
+                                      newRevenueItem: {
+                                        ...ch.newRevenueItem!,
+                                        volumeFormula: e.target.value || undefined,
+                                      },
+                                    }))
+                                  }
+                                  placeholder="напр.: ore_mined_kt * (ramp_up / 100)"
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono text-slate-800 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:bg-white focus:border-indigo-500"
+                                />
+                              </div>
+                              <div className="md:col-span-5">
+                                <label className="text-[11px] text-slate-500 block mb-1">
+                                  Формула выручки без НДС (млн ₽, DSL)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={change.newRevenueItem!.formula}
+                                  onChange={(e) =>
+                                    updateDraftChange(idx, (ch) => ({
+                                      ...ch,
+                                      newRevenueItem: {
+                                        ...ch.newRevenueItem!,
+                                        formula: e.target.value,
+                                      },
+                                    }))
+                                  }
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono text-indigo-900 bg-indigo-50/40 border border-indigo-200 rounded focus:outline-none focus:bg-white focus:border-indigo-500"
+                                />
+                              </div>
+                              <div className="md:col-span-2">
+                                <label className="text-[11px] text-slate-500 block mb-1">
+                                  НДС, %
+                                </label>
+                                <input
+                                  type="number"
+                                  value={change.newRevenueItem!.vatRate}
+                                  onChange={(e) =>
+                                    updateDraftChange(idx, (ch) => ({
+                                      ...ch,
+                                      newRevenueItem: {
+                                        ...ch.newRevenueItem!,
+                                        vatRate: Number(e.target.value) || 0,
+                                      },
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1.5 text-xs font-mono text-right bg-white border border-slate-200 rounded focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        )}
 
                         {/* Driver / Schedule Editors */}
                         {isOpex && (
@@ -638,10 +818,10 @@ export const IngestDocumentModal: React.FC<IngestDocumentModalProps> = ({
                               </div>
                             </div>
 
-                            {/* Clickable driver tokens to insert into formula */}
+                            {/* Clickable dynamic parameter tokens to insert into formula */}
                             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="text-slate-400">Вставить драйвер:</span>
-                              {DRIVER_TOKENS.map((tok) => (
+                              <span className="text-slate-400">Вставить переменную:</span>
+                              {dynamicDriverTokens.map((tok) => (
                                 <button
                                   key={tok.id}
                                   type="button"

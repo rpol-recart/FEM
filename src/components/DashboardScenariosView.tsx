@@ -41,14 +41,15 @@ interface DashboardScenariosViewProps {
   onOpenUploadModal: () => void;
   onOpenUploadWithDemo?: (doc: DemoDocumentTemplate) => void;
   onUpdateParameter: (paramId: string, newVal: number | number[]) => void;
+  onUpdateRevenueFormula?: (revId: string, newFormula: string) => void;
   onUpdateOpexFormula: (opexId: string, newFormula: string) => void;
   onUpdateSourceLink: (
-    section: 'parameters' | 'capex' | 'opex',
+    section: 'parameters' | 'revenue' | 'capex' | 'opex',
     id: string,
     sourceRef: SourceReference | undefined
   ) => void;
   onAddLinkedDriver: (payload: {
-    kind: 'opex' | 'capex';
+    kind: 'opex' | 'capex' | 'revenue';
     name: string;
     formula?: string;
     capexQ2Amount?: number;
@@ -60,7 +61,7 @@ interface DashboardScenariosViewProps {
 
 type WaterfallMode = 'quarterly' | 'bridge';
 type ShockAmplitude = 10 | 15 | 25;
-type MappingFilter = 'opex' | 'parameters' | 'capex';
+type MappingFilter = 'revenue' | 'opex' | 'parameters' | 'capex';
 
 const SCENARIO_COLORS = ['#1D4ED8', '#DC2626', '#15803D', '#7C3AED', '#D97706'];
 
@@ -91,6 +92,7 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
   onOpenUploadModal,
   onOpenUploadWithDemo,
   onUpdateParameter,
+  onUpdateRevenueFormula,
   onUpdateOpexFormula,
   onUpdateSourceLink,
   onAddLinkedDriver,
@@ -109,8 +111,10 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
   const [mappingTab, setMappingTab] = useState<MappingFilter>('opex');
   const [editingOpexId, setEditingOpexId] = useState<string | null>(null);
   const [opexFormulaDraft, setOpexFormulaDraft] = useState<string>('');
+  const [editingRevId, setEditingRevId] = useState<string | null>(null);
+  const [revFormulaDraft, setRevFormulaDraft] = useState<string>('');
   const [showCreateDriver, setShowCreateDriver] = useState<boolean>(false);
-  const [newDriverKind, setNewDriverKind] = useState<'opex' | 'capex'>('opex');
+  const [newDriverKind, setNewDriverKind] = useState<'opex' | 'capex' | 'revenue'>('opex');
   const [newDriverName, setNewDriverName] = useState<string>('');
   const [newDriverFormula, setNewDriverFormula] = useState<string>(
     'max(revenue * 0.03, 1.0) * inflationFactor'
@@ -291,7 +295,10 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
     onAddLinkedDriver({
       kind: newDriverKind,
       name: newDriverName.trim(),
-      formula: newDriverKind === 'opex' ? newDriverFormula.trim() : undefined,
+      formula:
+        newDriverKind === 'opex' || newDriverKind === 'revenue'
+          ? newDriverFormula.trim()
+          : undefined,
       capexQ2Amount: newDriverKind === 'capex' ? Number(newCapexAmount) || 0 : undefined,
       vatRate: 20,
       sourceRef: buildActiveLineSourceRef(),
@@ -1095,7 +1102,8 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                 <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md">
                   {(
                     [
-                      ['opex', `Драйверы OPEX (${project.opex.length})`],
+                      ['revenue', `Выручка (${(project.revenueStreams ?? []).length})`],
+                      ['opex', `OPEX (${project.opex.length})`],
                       ['parameters', `Параметры (${project.parameters.length})`],
                       ['capex', `CAPEX (${project.capex.length})`],
                     ] as Array<[MappingFilter, string]>
@@ -1124,8 +1132,8 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                 >
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-slate-900">
-                      Создать драйвер с привязкой к «{activeDoc?.name}» (строка #
-                      {activeLineObj?.lineNumber ?? 1})
+                      Создать драйвер с привязкой к «{activeDoc?.name ?? 'модели'}»
+                      {activeLineObj ? ` (строка #${activeLineObj.lineNumber})` : ''}
                     </span>
                     <button
                       type="button"
@@ -1139,29 +1147,32 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
                     <select
                       value={newDriverKind}
-                      onChange={(e) => setNewDriverKind(e.target.value as 'opex' | 'capex')}
+                      onChange={(e) =>
+                        setNewDriverKind(e.target.value as 'opex' | 'capex' | 'revenue')
+                      }
                       className="md:col-span-3 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-none"
                     >
                       <option value="opex">OPEX (формула)</option>
+                      <option value="revenue">Выручка (формула)</option>
                       <option value="capex">CAPEX (инвестиция)</option>
                     </select>
                     <input
                       type="text"
                       value={newDriverName}
                       onChange={(e) => setNewDriverName(e.target.value)}
-                      placeholder="Название статьи (например, Логистика готовой продукции)"
+                      placeholder="Название статьи (например, Реализация заготовки или Шихта)"
                       className="md:col-span-9 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
                       required
                     />
                   </div>
 
-                  {newDriverKind === 'opex' ? (
+                  {newDriverKind === 'opex' || newDriverKind === 'revenue' ? (
                     <div className="space-y-1.5">
                       <input
                         type="text"
                         value={newDriverFormula}
                         onChange={(e) => setNewDriverFormula(e.target.value)}
-                        placeholder="DSL формула, напр.: max(revenue * 0.03, 1.0) * inflationFactor"
+                        placeholder="DSL формула, напр.: volume * billet_price_kt * inflationFactor"
                         className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
                       />
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1201,6 +1212,133 @@ export const DashboardScenariosView: React.FC<DashboardScenariosViewProps> = ({
                     </button>
                   </div>
                 </form>
+              )}
+
+              {/* TAB 0: FORMULA-DRIVEN REVENUE STREAMS */}
+              {mappingTab === 'revenue' && (
+                <div className="divide-y divide-slate-200/80 border border-slate-200 rounded-md max-h-[300px] overflow-y-auto">
+                  {(project.revenueStreams ?? []).length === 0 ? (
+                    <div className="p-4 text-xs text-slate-500 text-center">
+                      Потоки выручки пока не заданы. Загрузите ТЭО проекта или добавьте поток выручки кнопкой «Новый драйвер из строки».
+                    </div>
+                  ) : (
+                    (project.revenueStreams ?? []).map((rs) => {
+                      const isEditing = editingRevId === rs.id;
+                      const tot = (computed.revenueByStream[rs.id] ?? []).reduce(
+                        (a, b) => a + b,
+                        0
+                      );
+                      const isLinkedToActiveDoc = rs.sourceRef?.docId === activeDoc?.id;
+                      const chips = formulaToReadableChips(rs.formula, paramNamesMap);
+
+                      return (
+                        <div key={rs.id} className="p-3 hover:bg-slate-50/70 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-900 truncate">
+                                {rs.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                                <span>НДС {rs.vatRate}%</span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums text-indigo-700 font-medium">
+                                  {formatNumberRu(tot, 1)} млн ₽ / 8 кв.
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {activeDoc && activeLineObj && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateSourceLink(
+                                      'revenue',
+                                      rs.id,
+                                      buildActiveLineSourceRef()
+                                    )
+                                  }
+                                  className={`px-2 py-1 text-[11px] rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                    isLinkedToActiveDoc &&
+                                    rs.sourceRef?.lineNumber === activeLineObj.lineNumber
+                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-medium'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700'
+                                  }`}
+                                >
+                                  {isLinkedToActiveDoc &&
+                                  rs.sourceRef?.lineNumber === activeLineObj.lineNumber
+                                    ? `Привязано к #${activeLineObj.lineNumber}`
+                                    : `Привязать к #${activeLineObj.lineNumber}`}
+                                </button>
+                              )}
+
+                              {onUpdateRevenueFormula && !isEditing && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingRevId(rs.id);
+                                    setRevFormulaDraft(rs.formula);
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  Формула
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isEditing && onUpdateRevenueFormula ? (
+                            <div className="space-y-1.5">
+                              <input
+                                type="text"
+                                value={revFormulaDraft}
+                                onChange={(e) => setRevFormulaDraft(e.target.value)}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono text-indigo-900 bg-white border border-indigo-400 rounded focus:outline-none"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingRevId(null)}
+                                  className="px-2 py-1 text-[11px] text-slate-600 hover:text-slate-900 cursor-pointer"
+                                >
+                                  Отмена
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onUpdateRevenueFormula(rs.id, revFormulaDraft);
+                                    setEditingRevId(null);
+                                  }}
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-700 hover:bg-indigo-800 rounded cursor-pointer"
+                                >
+                                  Применить
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                              <span className="text-slate-400 font-mono mr-0.5">=</span>
+                              {chips.map((c, idx) => (
+                                <span
+                                  key={idx}
+                                  className={
+                                    c.kind === 'var'
+                                      ? 'px-1.5 py-0.5 bg-indigo-50 text-indigo-800 rounded font-medium'
+                                      : c.kind === 'fn'
+                                        ? 'text-slate-700 font-semibold font-mono'
+                                        : 'text-slate-600 font-mono'
+                                  }
+                                >
+                                  {c.label}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               )}
 
               {/* TAB A: OPEX FORMULA DRIVERS & DOCUMENT LINKS */}

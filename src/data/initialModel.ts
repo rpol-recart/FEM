@@ -265,6 +265,24 @@ export const INITIAL_PROJECTS: FinancialProject[] = [
         },
       },
     ],
+    revenueStreams: [
+      {
+        id: 'rev_panels',
+        name: 'Реализация композитных панелей (опт)',
+        unit: 'тыс. м²',
+        volumeFormula: 'lines_count * capacity_per_line * (ramp_up / 100)',
+        formula: 'volume * unit_price / 1000 * inflationFactor',
+        vatRate: 20,
+        origin: 'link',
+        sourceRef: {
+          docId: 'doc_teo_staff',
+          docName: 'ТЭО_Производство_и_Штат.docx',
+          page: 1,
+          lineNumber: 1,
+          quote: '1. Отпускная цена композитных панелей (B2B опт): 1 180 ₽/м² без НДС.',
+        },
+      },
+    ],
     capex: [
       {
         id: 'capex_lines',
@@ -517,6 +535,24 @@ export const INITIAL_PROJECTS: FinancialProject[] = [
       { id: 'vat_rate', name: 'Ставка НДС', group: 'macro', unit: '%', value: 20, origin: 'input' },
       { id: 'profit_tax_rate', name: 'Налог на прибыль', group: 'macro', unit: '%', value: 25, origin: 'input' },
       { id: 'inflation_rate', name: 'Индексация тарифов и OPEX', group: 'macro', unit: '% год.', value: 6.5, origin: 'input' },
+    ],
+    revenueStreams: [
+      {
+        id: 'rev_storage',
+        name: 'Услуги хранения и складской обработки',
+        unit: 'тыс. опер.',
+        volumeFormula: 'lines_count * capacity_per_line * (ramp_up / 100)',
+        formula: 'volume * unit_price / 1000 * inflationFactor',
+        vatRate: 20,
+        origin: 'link',
+        sourceRef: {
+          docId: 'doc_hub_smeta',
+          docName: 'Смета_Склад_КлассА.pdf',
+          page: 1,
+          lineNumber: 3,
+          quote: '3. Тариф хранения и обработки: 940 ₽ за паллетоместо-операцию (без НДС).',
+        },
+      },
     ],
     capex: [
       { id: 'hub_racks', name: 'Стеллажные системы 18 000 п/м', category: 'Оборудование', schedule: [28, 20, 0, 0, 0, 0, 0, 0], vatRate: 20, paymentDelayQuarters: 0, depreciationYears: 8, origin: 'input', sourceRef: { docId: 'doc_hub_smeta', docName: 'Смета_Склад_КлассА.pdf', page: 1, lineNumber: 1, quote: '1. Стеллажные системы 18 тыс. п/м: 48,0 млн ₽ без НДС (Q1: 28,0; Q2: 20,0).' } },

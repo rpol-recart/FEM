@@ -193,6 +193,51 @@ export default function App() {
     showToast('Формула драйвера OPEX обновлена и пересчитана');
   };
 
+  const handleUpdateRevenueFormula = (revId: string, newFormula: string) => {
+    updateActiveProject((prev) => ({
+      ...prev,
+      revenueStreams: (prev.revenueStreams ?? []).map((r) =>
+        r.id === revId ? { ...r, formula: newFormula, origin: 'link' } : r
+      ),
+    }));
+    showToast('Формула потока выручки обновлена и пересчитана');
+  };
+
+  const handleAddManualParameter = (param: {
+    id: string;
+    name: string;
+    unit: string;
+    value: number;
+  }) => {
+    updateActiveProject((prev) => {
+      if (prev.parameters.some((p) => p.id === param.id)) {
+        return {
+          ...prev,
+          parameters: prev.parameters.map((p) =>
+            p.id === param.id
+              ? { ...p, name: param.name, unit: param.unit, value: param.value, origin: 'input' }
+              : p
+          ),
+        };
+      }
+      return {
+        ...prev,
+        parameters: [
+          ...prev.parameters,
+          {
+            id: param.id,
+            name: param.name,
+            group: 'production',
+            unit: param.unit,
+            value: param.value,
+            origin: 'input',
+          },
+        ],
+      };
+    });
+    showToast(`Добавлен параметр «${param.name}» (${param.id})`);
+  };
+
   const handleApproveAiOrigin = (section: 'parameters' | 'capex' | 'opex', id: string) => {
     updateActiveProject((prev) => {
       if (section === 'parameters') {
@@ -256,7 +301,7 @@ export default function App() {
   };
 
   const handleUpdateSourceLink = (
-    section: 'parameters' | 'capex' | 'opex',
+    section: 'parameters' | 'revenue' | 'capex' | 'opex',
     id: string,
     sourceRef: SourceReference | undefined
   ) => {
@@ -265,6 +310,14 @@ export default function App() {
         return {
           ...prev,
           parameters: prev.parameters.map((p) => (p.id === id ? { ...p, sourceRef } : p)),
+        };
+      }
+      if (section === 'revenue') {
+        return {
+          ...prev,
+          revenueStreams: (prev.revenueStreams ?? []).map((r) =>
+            r.id === id ? { ...r, sourceRef } : r
+          ),
         };
       }
       if (section === 'capex') {
@@ -284,14 +337,32 @@ export default function App() {
   };
 
   const handleAddLinkedDriver = (payload: {
-    kind: 'opex' | 'capex';
+    kind: 'opex' | 'capex' | 'revenue';
     name: string;
     formula?: string;
     capexQ2Amount?: number;
     vatRate: number;
     sourceRef?: SourceReference;
   }) => {
-    if (payload.kind === 'opex') {
+    if (payload.kind === 'revenue') {
+      const newId = `rev_linked_${Date.now()}`;
+      updateActiveProject((prev) => ({
+        ...prev,
+        revenueStreams: [
+          ...(prev.revenueStreams ?? []),
+          {
+            id: newId,
+            name: payload.name,
+            unit: 'тыс. т',
+            formula: payload.formula || '10.0 * inflationFactor',
+            vatRate: payload.vatRate,
+            origin: 'link',
+            sourceRef: payload.sourceRef,
+          },
+        ],
+      }));
+      showToast(`Добавлен поток выручки «${payload.name}»`);
+    } else if (payload.kind === 'opex') {
       const newId = `opex_linked_${Date.now()}`;
       updateActiveProject((prev) => ({
         ...prev,
@@ -323,7 +394,7 @@ export default function App() {
             schedule: [0, amt, 0, 0, 0, 0, 0, 0],
             vatRate: payload.vatRate,
             paymentDelayQuarters: 0,
-            depreciationYears: 5,
+            depreciationYears: 10,
             origin: 'input',
             sourceRef: payload.sourceRef,
           },
@@ -719,6 +790,7 @@ export default function App() {
               onUpdateCapexCell={handleUpdateCapexCell}
               onUpdateOpexFormula={handleUpdateOpexFormula}
               onApproveAiOrigin={handleApproveAiOrigin}
+              onAddManualParameter={handleAddManualParameter}
               onAddManualCapex={handleAddManualCapex}
               onAddManualOpex={handleAddManualOpex}
               pendingChanges={pendingChanges}
@@ -755,6 +827,7 @@ export default function App() {
                 setUploadModalOpen(true);
               }}
               onUpdateParameter={handleUpdateParameter}
+              onUpdateRevenueFormula={handleUpdateRevenueFormula}
               onUpdateOpexFormula={handleUpdateOpexFormula}
               onUpdateSourceLink={handleUpdateSourceLink}
               onAddLinkedDriver={handleAddLinkedDriver}
